@@ -61,8 +61,8 @@ static bool is_hex64(const char *s) {
 
 static bool check_from_catalog(UpdateInfo *out, char *err_buf, size_t err_sz) {
     char path[256];
-    snprintf(path, sizeof(path), "/%s/%s/main/pldmgr/payloads_v2.json",
-             SMS_UPDATE_REPO_OWNER, SMS_UPDATE_REPO_NAME);
+    snprintf(path, sizeof(path), "/%s/%s/main/pldmgr/payloads_v2.json?t=%lld",
+             SMS_UPDATE_REPO_OWNER, SMS_UPDATE_REPO_NAME, (long long)time(NULL));
 
     HttpResponse resp;
     if (!https_request("GET", "raw.githubusercontent.com", path, NULL, NULL,

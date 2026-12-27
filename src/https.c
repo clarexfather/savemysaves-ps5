@@ -886,7 +886,10 @@ static bool https_download_file_internal(const char *host,
                 written += rem_len;
             }
         }
-        if (ok && cb) cb("Baixando do Google Drive...", written, has_cl ? total : 0, ud);
+        const char *dl_stage = (host && strstr(host, "googleapis.com"))
+                                   ? "Baixando do Google Drive..."
+                                   : "Baixando atualização...";
+        if (ok && cb) cb(dl_stage, written, has_cl ? total : 0, ud);
     }
 
     unsigned char *buf = (unsigned char *)malloc(SMS_IO_BUF_BYTES);
@@ -927,7 +930,10 @@ static bool https_download_file_internal(const char *host,
             uint64_t now = monotonic_ms();
             if ((has_cl && written >= total) || now - last_dl_cb_ms >= SMS_CB_THROTTLE_MS) {
                 last_dl_cb_ms = now;
-                cb("Baixando do Google Drive...", written, has_cl ? total : 0, ud);
+                const char *dl_stage = (host && strstr(host, "googleapis.com"))
+                                           ? "Baixando do Google Drive..."
+                                           : "Baixando atualização...";
+                cb(dl_stage, written, has_cl ? total : 0, ud);
             }
         }
     }
