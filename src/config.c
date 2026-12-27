@@ -63,6 +63,8 @@ void config_set_defaults(AppConfig *cfg) {
     cfg->auto_sync_interval_sec = 900;
     cfg->auto_sync_ingame_max_mb = 512;
     cfg->bind_loopback_only = false;
+    cfg->auto_update_enabled = false;
+    cfg->last_notified_version[0] = '\0';
     snprintf(cfg->language, sizeof(cfg->language), "pt-BR");
     detect_console_name(cfg->console_name, sizeof(cfg->console_name));
 #ifdef SMS_DEFAULT_CLIENT_ID
@@ -167,6 +169,12 @@ bool config_load(AppConfig *cfg) {
     if (cJSON_IsBool(bl)) {
         cfg->bind_loopback_only = cJSON_IsTrue(bl);
     }
+    const cJSON *au = cJSON_GetObjectItemCaseSensitive(root, "auto_update_enabled");
+    if (cJSON_IsBool(au)) {
+        cfg->auto_update_enabled = cJSON_IsTrue(au);
+    }
+    copy_json_str(root, "last_notified_version", cfg->last_notified_version,
+                  sizeof(cfg->last_notified_version));
     copy_json_str(root, "language", cfg->language, sizeof(cfg->language));
     if (strcmp(cfg->language, "en-US") != 0 && strcmp(cfg->language, "pt-BR") != 0) {
         snprintf(cfg->language, sizeof(cfg->language), "pt-BR");
@@ -200,6 +208,8 @@ bool config_save(const AppConfig *cfg) {
     cJSON_AddNumberToObject(root, "auto_sync_interval_sec", cfg->auto_sync_interval_sec);
     cJSON_AddNumberToObject(root, "auto_sync_ingame_max_mb", (double)cfg->auto_sync_ingame_max_mb);
     cJSON_AddBoolToObject(root, "bind_loopback_only", cfg->bind_loopback_only);
+    cJSON_AddBoolToObject(root, "auto_update_enabled", cfg->auto_update_enabled);
+    cJSON_AddStringToObject(root, "last_notified_version", cfg->last_notified_version);
     cJSON_AddStringToObject(root, "language", cfg->language[0] ? cfg->language : "pt-BR");
 
     char *out = cJSON_Print(root);

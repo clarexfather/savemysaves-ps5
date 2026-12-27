@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#define SMS_VERSION     "1.2"
 #define SMS_DATA_DIR    "/data/savemysave"
 #define SMS_BACKUP_DIR  "/data/savemysave/backups"
 #define SMS_TMP_DIR     "/data/savemysave/tmp"
@@ -24,6 +25,8 @@ typedef struct {
     int auto_sync_interval_sec;      /* periodic in-game sync interval (default 900s = 15m) */
     uint64_t auto_sync_ingame_max_mb;/* max save size for in-game periodic sync (0 = unlimited, default 512 MB) */
     bool bind_loopback_only;
+    bool auto_update_enabled;
+    char last_notified_version[32];
     char language[16];               /* "pt-BR" or "en-US" */
 } AppConfig;
 

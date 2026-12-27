@@ -18,6 +18,7 @@ SRCS := \
 	src/https.c \
 	src/gdrive.c \
 	src/sync.c \
+	src/updater.c \
 	third_party/cJSON.c \
 	third_party/miniz.c
 
@@ -50,7 +51,7 @@ $(ELF): $(OBJS)
 $(INSTALL_ELF): src/install_tile.c
 	$(CC) -O2 -Wall -Werror -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService -o $@ $<
 
-$(OBJS): src/config.h src/saves.h src/gdrive.h src/sync.h src/https.h src/meta_cache.h
+$(OBJS): src/config.h src/saves.h src/gdrive.h src/sync.h src/https.h src/meta_cache.h src/updater.h
 src/https.o: src/https.c src/ca_bundle.h
 src/main.o: src/main.c src/webui.h src/qrcode_js.h src/icon0_png.h
 

@@ -4,6 +4,7 @@
 #include "meta_cache.h"
 #include "saves.h"
 #include "sync.h"
+#include "updater.h"
 #include "qrcode_js.h"
 #include "icon0_png.h"
 #include "webui.h"
@@ -227,7 +228,9 @@ typedef enum {
     JOB_DOWNLOAD_ALL,
     JOB_UPLOAD_ALL,
     JOB_SYNC_SELECTED,
-    JOB_DEVICE_AUTH
+    JOB_DEVICE_AUTH,
+    JOB_CHECK_UPDATE,
+    JOB_APPLY_UPDATE
 } JobKind;
 
 typedef struct {
@@ -283,6 +286,8 @@ typedef struct {
     uint64_t progress_total;
 
     DeviceAuthSession auth_sess;
+    UpdateInfo update_info;
+    int64_t last_update_check_at;
 
     RestoredMark restored[SMS_RESTORE_RING_SZ];
     int restored_pos;
@@ -647,6 +652,82 @@ static void *worker_thread(void *arg) {
         app->busy = false;
         pthread_mutex_unlock(&app->mu);
         free(cm);
+        return NULL;
+    }
+
+    if (job == JOB_CHECK_UPDATE) {
+        job_progress("Verificando atualizações...", 0, 0, app);
+        UpdateInfo ui;
+        bool ok = updater_check(&ui, err, sizeof(err));
+        pthread_mutex_lock(&app->mu);
+        app->last_update_check_at = (int64_t)time(NULL);
+        if (ok) {
+            app->update_info = ui;
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            if (ui.available) {
+                snprintf(app->modal_title, sizeof(app->modal_title), "Atualização disponível (%s)", ui.latest_version);
+                snprintf(app->modal_msg, sizeof(app->modal_msg),
+                         "Uma nova versão (%s) está disponível (atual: v%s). Clique no botão 'Atualizar' no topo para instalar.",
+                         ui.latest_version, SMS_VERSION);
+            } else {
+                snprintf(app->modal_title, sizeof(app->modal_title), "Save My Saves atualizado");
+                snprintf(app->modal_msg, sizeof(app->modal_msg),
+                         "Você já está na versão mais recente (v%s).", SMS_VERSION);
+            }
+        } else {
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title), "Erro ao verificar atualizações");
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                     err[0] ? err : "Não foi possível consultar o GitHub agora.");
+        }
+        app->busy = false;
+        pthread_mutex_unlock(&app->mu);
+        return NULL;
+    }
+
+    if (job == JOB_APPLY_UPDATE) {
+        pthread_mutex_lock(&app->mu);
+        UpdateInfo ui = app->update_info;
+        pthread_mutex_unlock(&app->mu);
+
+        if (!ui.available || !ui.download_url[0]) {
+            if (!updater_check(&ui, err, sizeof(err)) || !ui.available) {
+                pthread_mutex_lock(&app->mu);
+                snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+                snprintf(app->modal_title, sizeof(app->modal_title), "Sem atualização disponível");
+                snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                         err[0] ? err : "Você já está na versão mais recente.");
+                app->busy = false;
+                pthread_mutex_unlock(&app->mu);
+                return NULL;
+            }
+        }
+
+        bool restarted = false;
+        bool ok = updater_apply(&ui, &restarted, job_progress, app, err, sizeof(err));
+        pthread_mutex_lock(&app->mu);
+        if (ok) {
+            app->update_info.available = false;
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title), "Atualizado para %s!", ui.latest_version);
+            if (restarted) {
+                snprintf(app->modal_msg, sizeof(app->modal_msg),
+                         "Atualização instalada e reiniciando o daemon agora. Recarregue a página em instantes.");
+                ps5_notify("Save My Saves atualizado para %s!", ui.latest_version);
+            } else {
+                snprintf(app->modal_msg, sizeof(app->modal_msg),
+                         "Atualização %s instalada em disco! Será ativada automaticamente no próximo boot do PS5.",
+                         ui.latest_version);
+                ps5_notify("Save My Saves %s pronto (será ativado no próximo boot).", ui.latest_version);
+            }
+        } else {
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title), "Falha na atualização");
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                     err[0] ? err : "Não foi possível baixar ou instalar a atualização.");
+        }
+        app->busy = false;
+        pthread_mutex_unlock(&app->mu);
         return NULL;
     }
 
@@ -1266,6 +1347,61 @@ static void *auto_sync_thread(void *arg) {
             app->busy = false;
             pthread_mutex_unlock(&app->mu);
         }
+
+        /* 4. Periodic self-update check (on boot + every 24h) */
+        int64_t now_upd = (int64_t)time(NULL);
+        pthread_mutex_lock(&app->mu);
+        int64_t last_chk = app->last_update_check_at;
+        bool is_busy_now = app->busy;
+        bool auto_upd = app->cfg.auto_update_enabled;
+        pthread_mutex_unlock(&app->mu);
+
+        if (!is_busy_now && (last_chk == 0 || now_upd - last_chk >= 86400)) {
+            UpdateInfo ui;
+            char uerr[128] = {0};
+            if (updater_check(&ui, uerr, sizeof(uerr))) {
+                pthread_mutex_lock(&app->mu);
+                app->last_update_check_at = now_upd;
+                app->update_info = ui;
+                bool should_notify = ui.available && !auto_upd &&
+                                     strcmp(app->cfg.last_notified_version, ui.latest_version) != 0;
+                if (should_notify) {
+                    snprintf(app->cfg.last_notified_version,
+                             sizeof(app->cfg.last_notified_version), "%s", ui.latest_version);
+                    config_save(&app->cfg);
+                }
+                pthread_mutex_unlock(&app->mu);
+
+                if (should_notify) {
+                    ps5_notify("Save My Saves %s disponível! Abra o app na aba Mídia para atualizar.",
+                               ui.latest_version);
+                } else if (ui.available && auto_upd) {
+                    pthread_mutex_lock(&app->mu);
+                    bool can_upd = !app->busy;
+                    if (can_upd) app->busy = true;
+                    pthread_mutex_unlock(&app->mu);
+                    if (can_upd) {
+                        bool restarted = false;
+                        if (updater_apply(&ui, &restarted, NULL, NULL, uerr, sizeof(uerr))) {
+                            pthread_mutex_lock(&app->mu);
+                            app->update_info.available = false;
+                            app->busy = false;
+                            pthread_mutex_unlock(&app->mu);
+                            ps5_notify("Save My Saves atualizado automaticamente para %s!", ui.latest_version);
+                        } else {
+                            pthread_mutex_lock(&app->mu);
+                            app->busy = false;
+                            pthread_mutex_unlock(&app->mu);
+                        }
+                    }
+                }
+            } else {
+                /* Retry update check in 10 minutes on transient boot network error */
+                pthread_mutex_lock(&app->mu);
+                app->last_update_check_at = now_upd - 86400 + 600;
+                pthread_mutex_unlock(&app->mu);
+            }
+        }
     }
     return NULL;
 }
@@ -1337,6 +1473,10 @@ static char *build_state_json(App *app) {
     cJSON_AddBoolToObject(root, "cloud_loaded", app->cloud_loaded);
     cJSON_AddBoolToObject(root, "has_oauth", config_has_oauth_client(&app->cfg));
     cJSON_AddBoolToObject(root, "auto_sync_enabled", app->cfg.auto_sync_enabled);
+    cJSON_AddBoolToObject(root, "auto_update_enabled", app->cfg.auto_update_enabled);
+    cJSON_AddStringToObject(root, "version", SMS_VERSION);
+    cJSON_AddBoolToObject(root, "update_available", app->update_info.available);
+    cJSON_AddStringToObject(root, "update_version", app->update_info.latest_version);
     cJSON_AddStringToObject(root, "language", app->cfg.language[0] ? app->cfg.language : "pt-BR");
     cJSON_AddStringToObject(root, "console_name", app->cfg.console_name);
     cJSON_AddNumberToObject(root, "last_sync_at", (double)app->cfg.last_sync_at);
@@ -1724,6 +1864,40 @@ static void handle_client(int fd) {
             }
             cJSON_Delete(j);
         }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/autoupdate") == 0) {
+        cJSON *j = body ? cJSON_Parse(body) : NULL;
+        if (j) {
+            const cJSON *en = cJSON_GetObjectItemCaseSensitive(j, "enabled");
+            if (cJSON_IsBool(en)) {
+                pthread_mutex_lock(&g_app.mu);
+                if (!g_app.busy) {
+                    g_app.cfg.auto_update_enabled = cJSON_IsTrue(en);
+                    config_save(&g_app.cfg);
+                    snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                             g_app.cfg.auto_update_enabled
+                                 ? "Auto-Update em segundo plano ATIVADO."
+                                 : "Auto-Update em segundo plano DESATIVADO.");
+                }
+                pthread_mutex_unlock(&g_app.mu);
+            }
+            cJSON_Delete(j);
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/update/check") == 0) {
+        start_job(&g_app, JOB_CHECK_UPDATE, NULL, "Verificando Atualizações");
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/update/apply") == 0) {
+        start_job(&g_app, JOB_APPLY_UPDATE, NULL, "Atualizando Save My Saves");
         send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
         return;
     }

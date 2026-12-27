@@ -707,15 +707,17 @@ static bool chunked_write_bytes(ChunkedFileState *st, const unsigned char *data,
     return true;
 }
 
-bool https_download_file_limited(const char *host,
-                                 const char *path,
-                                 const char *auth_bearer,
-                                 const char *dst_path,
-                                 uint64_t max_bytes,
-                                 int *out_status,
-                                 ProgressCb cb, void *ud,
-                                 char *err_buf, size_t err_sz) {
+static bool https_download_file_internal(const char *host,
+                                         const char *path,
+                                         const char *auth_bearer,
+                                         const char *dst_path,
+                                         uint64_t max_bytes,
+                                         int *out_status,
+                                         char *out_location, size_t out_loc_sz,
+                                         ProgressCb cb, void *ud,
+                                         char *err_buf, size_t err_sz) {
     if (out_status) *out_status = 0;
+    if (out_location && out_loc_sz > 0) out_location[0] = '\0';
 
     TlsConn *conn = (TlsConn *)calloc(1, sizeof(TlsConn));
     if (!conn) {
@@ -778,6 +780,9 @@ bool https_download_file_limited(const char *host,
     const char *sp = strchr(hbuf, ' ');
     if (sp) status = atoi(sp + 1);
     if (out_status) *out_status = status;
+    if (out_location && out_loc_sz > 0) {
+        extract_header_value(hbuf, "Location", out_location, out_loc_sz);
+    }
 
     bool has_cl = false;
     uint64_t total = 0;
@@ -892,6 +897,69 @@ bool https_download_file_limited(const char *host,
         remove(dst_path);
     }
     return ok;
+}
+
+bool https_download_file_limited(const char *host,
+                                 const char *path,
+                                 const char *auth_bearer,
+                                 const char *dst_path,
+                                 uint64_t max_bytes,
+                                 int *out_status,
+                                 ProgressCb cb, void *ud,
+                                 char *err_buf, size_t err_sz) {
+    return https_download_file_internal(host, path, auth_bearer, dst_path, max_bytes,
+                                        out_status, NULL, 0, cb, ud, err_buf, err_sz);
+}
+
+static bool split_https_url(const char *url, char *host, size_t host_sz, char *path, size_t path_sz) {
+    if (!url || strncmp(url, "https://", 8) != 0) return false;
+    const char *h = url + 8;
+    const char *sl = strchr(h, '/');
+    size_t hlen = sl ? (size_t)(sl - h) : strlen(h);
+    if (hlen == 0 || hlen >= host_sz) return false;
+    memcpy(host, h, hlen);
+    host[hlen] = '\0';
+    snprintf(path, path_sz, "%s", sl ? sl : "/");
+    return true;
+}
+
+bool https_download_url_follow(const char *url,
+                               uint64_t max_bytes,
+                               HostAllowCb host_allow,
+                               const char *dst_path,
+                               ProgressCb cb, void *ud,
+                               char *err_buf, size_t err_sz) {
+    char cur_url[1024];
+    snprintf(cur_url, sizeof(cur_url), "%s", url ? url : "");
+
+    for (int hop = 0; hop < 5; hop++) {
+        char host[256] = {0};
+        char path[1024] = {0};
+        if (!split_https_url(cur_url, host, sizeof(host), path, sizeof(path))) {
+            if (err_buf) snprintf(err_buf, err_sz, "URL de download inválida.");
+            return false;
+        }
+        if (host_allow && !host_allow(host)) {
+            if (err_buf) snprintf(err_buf, err_sz, "Host de download não permitido (%s).", host);
+            return false;
+        }
+
+        int status = 0;
+        char loc[1024] = {0};
+        if (https_download_file_internal(host, path, NULL, dst_path, max_bytes,
+                                         &status, loc, sizeof(loc), cb, ud, err_buf, err_sz)) {
+            return true;
+        }
+        if ((status == 301 || status == 302 || status == 303 || status == 307 || status == 308) && loc[0]) {
+            snprintf(cur_url, sizeof(cur_url), "%s", loc);
+            if (err_buf) err_buf[0] = '\0';
+            continue;
+        }
+        return false;
+    }
+
+    if (err_buf) snprintf(err_buf, err_sz, "Muitos redirecionamentos ao baixar atualização.");
+    return false;
 }
 
 bool https_download_file(const char *host,

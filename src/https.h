@@ -78,6 +78,15 @@ bool https_download_file_limited(const char *host,
                                  ProgressCb cb, void *ud,
                                  char *err_buf, size_t err_sz);
 
+typedef bool (*HostAllowCb)(const char *host);
+
+bool https_download_url_follow(const char *url,
+                               uint64_t max_bytes,
+                               HostAllowCb host_allow,
+                               const char *dst_path,
+                               ProgressCb cb, void *ud,
+                               char *err_buf, size_t err_sz);
+
 void url_encode(const char *src, char *dst, size_t dst_sz);
 
 #endif
