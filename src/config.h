@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SMS_VERSION     "1.2"
+#define SMS_VERSION     "1.2.1"
 #define SMS_DATA_DIR    "/data/savemysave"
 #define SMS_BACKUP_DIR  "/data/savemysave/backups"
 #define SMS_TMP_DIR     "/data/savemysave/tmp"

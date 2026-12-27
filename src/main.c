@@ -660,25 +660,33 @@ static void *worker_thread(void *arg) {
         UpdateInfo ui;
         bool ok = updater_check(&ui, err, sizeof(err));
         pthread_mutex_lock(&app->mu);
+        bool en = (strcmp(app->cfg.language, "en-US") == 0);
         app->last_update_check_at = (int64_t)time(NULL);
         if (ok) {
             app->update_info = ui;
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
             if (ui.available) {
-                snprintf(app->modal_title, sizeof(app->modal_title), "Atualização disponível (%s)", ui.latest_version);
+                snprintf(app->modal_title, sizeof(app->modal_title),
+                         en ? "Update available (%s)" : "Atualização disponível (%s)",
+                         ui.latest_version);
                 snprintf(app->modal_msg, sizeof(app->modal_msg),
-                         "Uma nova versão (%s) está disponível (atual: v%s). Clique no botão 'Atualizar' no topo para instalar.",
+                         en ? "A new version (%s) is available (current: v%s). Click the 'Update' button at the top to install."
+                            : "Uma nova versão (%s) está disponível (atual: v%s). Clique no botão 'Atualizar' no topo para instalar.",
                          ui.latest_version, SMS_VERSION);
             } else {
-                snprintf(app->modal_title, sizeof(app->modal_title), "Save My Saves atualizado");
+                snprintf(app->modal_title, sizeof(app->modal_title),
+                         en ? "Save My Saves is up to date" : "Save My Saves atualizado");
                 snprintf(app->modal_msg, sizeof(app->modal_msg),
-                         "Você já está na versão mais recente (v%s).", SMS_VERSION);
+                         en ? "You are already running the latest version (v%s)."
+                            : "Você já está na versão mais recente (v%s).",
+                         SMS_VERSION);
             }
         } else {
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title), "Erro ao verificar atualizações");
+            snprintf(app->modal_title, sizeof(app->modal_title),
+                     en ? "Failed to check for updates" : "Erro ao verificar atualizações");
             snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
-                     err[0] ? err : "Não foi possível consultar o GitHub agora.");
+                     err[0] ? err : (en ? "Could not reach GitHub right now." : "Não foi possível consultar o GitHub agora."));
         }
         app->busy = false;
         pthread_mutex_unlock(&app->mu);
@@ -688,15 +696,17 @@ static void *worker_thread(void *arg) {
     if (job == JOB_APPLY_UPDATE) {
         pthread_mutex_lock(&app->mu);
         UpdateInfo ui = app->update_info;
+        bool en = (strcmp(app->cfg.language, "en-US") == 0);
         pthread_mutex_unlock(&app->mu);
 
         if (!ui.available || !ui.download_url[0]) {
             if (!updater_check(&ui, err, sizeof(err)) || !ui.available) {
                 pthread_mutex_lock(&app->mu);
                 snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-                snprintf(app->modal_title, sizeof(app->modal_title), "Sem atualização disponível");
+                snprintf(app->modal_title, sizeof(app->modal_title),
+                         en ? "No update available" : "Sem atualização disponível");
                 snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
-                         err[0] ? err : "Você já está na versão mais recente.");
+                         err[0] ? err : (en ? "You are already on the latest version." : "Você já está na versão mais recente."));
                 app->busy = false;
                 pthread_mutex_unlock(&app->mu);
                 return NULL;
@@ -706,25 +716,30 @@ static void *worker_thread(void *arg) {
         bool restarted = false;
         bool ok = updater_apply(&ui, &restarted, job_progress, app, err, sizeof(err));
         pthread_mutex_lock(&app->mu);
+        en = (strcmp(app->cfg.language, "en-US") == 0);
         if (ok) {
             app->update_info.available = false;
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title), "Atualizado para %s!", ui.latest_version);
+            snprintf(app->modal_title, sizeof(app->modal_title),
+                     en ? "Updated to %s!" : "Atualizado para %s!", ui.latest_version);
             if (restarted) {
                 snprintf(app->modal_msg, sizeof(app->modal_msg),
-                         "Atualização instalada e reiniciando o daemon agora. Recarregue a página em instantes.");
-                ps5_notify("Save My Saves atualizado para %s!", ui.latest_version);
+                         en ? "Update installed and restarting daemon now. Reload the page in a moment."
+                            : "Atualização instalada e reiniciando o daemon agora. Recarregue a página em instantes.");
+                ps5_notify(en ? "Save My Saves updated to %s!" : "Save My Saves atualizado para %s!", ui.latest_version);
             } else {
                 snprintf(app->modal_msg, sizeof(app->modal_msg),
-                         "Atualização %s instalada em disco! Será ativada automaticamente no próximo boot do PS5.",
+                         en ? "Update %s installed to disk! It will be active automatically on next PS5 boot."
+                            : "Atualização %s instalada em disco! Será ativada automaticamente no próximo boot do PS5.",
                          ui.latest_version);
-                ps5_notify("Save My Saves %s pronto (será ativado no próximo boot).", ui.latest_version);
+                ps5_notify(en ? "Save My Saves %s ready (active on next boot)." : "Save My Saves %s pronto (será ativado no próximo boot).", ui.latest_version);
             }
         } else {
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title), "Falha na atualização");
+            snprintf(app->modal_title, sizeof(app->modal_title),
+                     en ? "Update failed" : "Falha na atualização");
             snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
-                     err[0] ? err : "Não foi possível baixar ou instalar a atualização.");
+                     err[0] ? err : (en ? "Could not download or install the update." : "Não foi possível baixar ou instalar a atualização."));
         }
         app->busy = false;
         pthread_mutex_unlock(&app->mu);
