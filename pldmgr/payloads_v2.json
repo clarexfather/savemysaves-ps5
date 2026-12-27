@@ -6,11 +6,11 @@
       "id": "save-my-saves",
       "name": "Save My Saves",
       "filename": "Save-My-Saves.elf",
-      "version": "v1.2.2",
+      "version": "v1.2.3",
       "category": "Files & Saves",
       "description": "Bidirectional PS5 & PS4 cloud save sync with Google Drive",
       "url": "https://github.com/clarexfather/savemysaves-ps5/releases/latest/download/Save-My-Saves.elf",
-      "checksum": "8ba1386ff516d5e1e56a42cd225a96246211d256b8a754e24c5f1fd4b784fcb4",
+      "checksum": "3ed18dc18b3c4e4a1a0d2fb06ce4532f3315c9c8d224062ca2edaebaad01f5e5",
       "icon_key": "e71242ab7671dc4ba8384de631c2796994206462fdfed3a37c20ec94a5959cf3"
     }
   ]
