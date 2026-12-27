@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <mbedtls/sha256.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,6 +19,37 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+#define SMS_MAX_DIR_DEPTH     16
+#define SMS_MAX_ZIP_FILES     8192
+#define SMS_MAX_ZIP_UNCOMP    (32ULL * 1024 * 1024 * 1024)
+
+static bool is_hex_uid(const char *name);
+
+bool saves_is_valid_title_id(const char *name) {
+    if (!name || strlen(name) != 9) return false;
+    if (strncmp(name, "PPSA", 4) != 0 && strncmp(name, "CUSA", 4) != 0) return false;
+    for (int i = 4; i < 9; i++) {
+        if (!isdigit((unsigned char)name[i])) return false;
+    }
+    return true;
+}
+
+static void fsync_dir_path(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
+
+static void fsync_file_path(const char *path) {
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
 
 typedef struct {
     char abs_path[512];
@@ -70,13 +102,19 @@ static int fl_cmp(const void *a, const void *b) {
     return strcmp(fa->rel_path, fb->rel_path);
 }
 
-static void collect_dir_recursive(const char *base_home, const char *rel_dir, FileList *fl) {
+static bool collect_dir_recursive(const char *base_home, const char *rel_dir, FileList *fl, int depth) {
+    if (depth > SMS_MAX_DIR_DEPTH) return false;
+
     char full_dir[512];
-    snprintf(full_dir, sizeof(full_dir), "%s/%s", base_home, rel_dir);
+    int fn = snprintf(full_dir, sizeof(full_dir), "%s/%s", base_home, rel_dir);
+    if (fn < 0 || (size_t)fn >= sizeof(full_dir)) return false;
 
     DIR *d = opendir(full_dir);
-    if (!d) return;
+    if (!d) {
+        return (errno == ENOENT);
+    }
 
+    bool ok = true;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
@@ -84,22 +122,39 @@ static void collect_dir_recursive(const char *base_home, const char *rel_dir, Fi
         }
         char child_rel[256];
         char child_abs[512];
-        snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_dir, ent->d_name);
-        snprintf(child_abs, sizeof(child_abs), "%s/%s", base_home, child_rel);
+        int rn = snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_dir, ent->d_name);
+        int an = snprintf(child_abs, sizeof(child_abs), "%s/%s", base_home, child_rel);
+        if (rn < 0 || (size_t)rn >= sizeof(child_rel) ||
+            an < 0 || (size_t)an >= sizeof(child_abs)) {
+            ok = false;
+            break;
+        }
 
         struct stat st;
-        if (stat(child_abs, &st) != 0) continue;
+        if (lstat(child_abs, &st) != 0) {
+            ok = false;
+            break;
+        }
+        if (S_ISLNK(st.st_mode)) continue;
 
         if (S_ISDIR(st.st_mode)) {
-            collect_dir_recursive(base_home, child_rel, fl);
+            if (!collect_dir_recursive(base_home, child_rel, fl, depth + 1)) {
+                ok = false;
+                break;
+            }
         } else if (S_ISREG(st.st_mode)) {
-            fl_push(fl, child_abs, child_rel, (uint64_t)st.st_size, (int64_t)st.st_mtime, (uint64_t)st.st_ino);
+            if (!fl_push(fl, child_abs, child_rel, (uint64_t)st.st_size, (int64_t)st.st_mtime, (uint64_t)st.st_ino)) {
+                ok = false;
+                break;
+            }
         }
     }
     closedir(d);
+    return ok;
 }
 
-static void collect_save_files_base(const char *base_home, const char *title_id, bool is_ps5, FileList *fl) {
+static bool collect_save_files_base(const char *base_home, const char *title_id, bool is_ps5, FileList *fl) {
+    if (!saves_is_valid_title_id(title_id)) return false;
     char data_rel[128];
     char meta_rel[128];
     if (is_ps5) {
@@ -110,18 +165,20 @@ static void collect_save_files_base(const char *base_home, const char *title_id,
         snprintf(meta_rel, sizeof(meta_rel), "savedata_meta/user/%s", title_id);
     }
 
-    collect_dir_recursive(base_home, data_rel, fl);
-    collect_dir_recursive(base_home, meta_rel, fl);
+    if (!collect_dir_recursive(base_home, data_rel, fl, 0)) return false;
+    if (!collect_dir_recursive(base_home, meta_rel, fl, 0)) return false;
 
     if (fl->count > 1) {
         qsort(fl->items, fl->count, sizeof(FileEntry), fl_cmp);
     }
+    return true;
 }
 
-static void collect_save_files(const char *uid, const char *title_id, bool is_ps5, FileList *fl) {
+static bool collect_save_files(const char *uid, const char *title_id, bool is_ps5, FileList *fl) {
+    if (!is_hex_uid(uid) || !saves_is_valid_title_id(title_id)) return false;
     char home[128];
     snprintf(home, sizeof(home), "/user/home/%s", uid);
-    collect_save_files_base(home, title_id, is_ps5, fl);
+    return collect_save_files_base(home, title_id, is_ps5, fl);
 }
 
 static void remove_dir_recursive(const char *path) {
@@ -259,7 +316,11 @@ void saves_prune_backups(const char *uid, const char *title_id, int keep_max) {
     snprintf(prefix, sizeof(prefix), "%s_%s_", uid, title_id);
     size_t plen = strlen(prefix);
 
-    BackupEntry list[64];
+    BackupEntry *list = (BackupEntry *)malloc(64 * sizeof(BackupEntry));
+    if (!list) {
+        closedir(d);
+        return;
+    }
     int count = 0;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && count < 64) {
@@ -281,6 +342,7 @@ void saves_prune_backups(const char *uid, const char *title_id, int keep_max) {
             remove(list[i].path);
         }
     }
+    free(list);
 }
 
 static bool is_hex_uid(const char *name) {
@@ -328,7 +390,9 @@ int saves_list_users(UserProfile *out, int max_users) {
 }
 
 void saves_resolve_title_name(const char *title_id, char *out, size_t out_sz) {
-    snprintf(out, out_sz, "%s", title_id);
+    if (!out || out_sz == 0) return;
+    snprintf(out, out_sz, "%s", title_id ? title_id : "");
+    if (!saves_is_valid_title_id(title_id)) return;
 
     char path[256];
     snprintf(path, sizeof(path), "/user/appmeta/%s/param.json", title_id);
@@ -380,15 +444,6 @@ void saves_resolve_title_name(const char *title_id, char *out, size_t out_sz) {
     }
 }
 
-static bool is_valid_title_dir(const char *name) {
-    if (!name || strlen(name) != 9) return false;
-    if (strncmp(name, "PPSA", 4) != 0 && strncmp(name, "CUSA", 4) != 0) return false;
-    for (int i = 4; i < 9; i++) {
-        if (!isdigit((unsigned char)name[i])) return false;
-    }
-    return true;
-}
-
 static void scan_save_root(const char *uid, bool is_ps5, LocalSave *out, int *count, int max_saves) {
     char dir_path[256];
     snprintf(dir_path, sizeof(dir_path), "/user/home/%s/%s",
@@ -399,7 +454,7 @@ static void scan_save_root(const char *uid, bool is_ps5, LocalSave *out, int *co
 
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && *count < max_saves) {
-        if (!is_valid_title_dir(ent->d_name)) continue;
+        if (!saves_is_valid_title_id(ent->d_name)) continue;
 
         char full[512];
         snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
@@ -408,8 +463,7 @@ static void scan_save_root(const char *uid, bool is_ps5, LocalSave *out, int *co
 
         FileList fl;
         fl_init(&fl);
-        collect_save_files(uid, ent->d_name, is_ps5, &fl);
-        if (fl.count == 0) {
+        if (!collect_save_files(uid, ent->d_name, is_ps5, &fl) || fl.count == 0) {
             fl_free(&fl);
             continue;
         }
@@ -456,8 +510,7 @@ static bool compute_hash_for_base(const char *base_home, const char *title_id, b
                                   char out_hex[65], ProgressCb cb, void *ud) {
     FileList fl;
     fl_init(&fl);
-    collect_save_files_base(base_home, title_id, is_ps5, &fl);
-    if (fl.count == 0) {
+    if (!collect_save_files_base(base_home, title_id, is_ps5, &fl) || fl.count == 0) {
         fl_free(&fl);
         return false;
     }
@@ -617,18 +670,26 @@ static bool verify_filelist_unchanged(const char *uid, const char *title_id, boo
 
     FileList after;
     fl_init(&after);
-    collect_save_files(uid, title_id, is_ps5, &after);
-    bool same_count = (after.count == orig->count);
+    bool collect_ok = collect_save_files(uid, title_id, is_ps5, &after);
+    bool same_count = collect_ok && (after.count == orig->count);
     fl_free(&after);
     return same_count;
 }
 
-bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char *zip_path,
+bool saves_pack_zip_with_meta(const char *uid, const LocalSave *save, const char *zip_path,
                               char out_sha256[65],
+                              uint64_t *out_total_size, int64_t *out_latest_mtime,
                               AbortCheckCb abort_cb, void *abort_ud,
                               ProgressCb cb, void *ud,
                               char *err_buf, size_t err_sz) {
     if (out_sha256) out_sha256[0] = '\0';
+    if (out_total_size) *out_total_size = 0;
+    if (out_latest_mtime) *out_latest_mtime = 0;
+
+    if (!save || !is_hex_uid(uid) || !saves_is_valid_title_id(save->title_id)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Identificador de usuário ou jogo inválido.");
+        return false;
+    }
 
     if ((abort_cb && abort_cb(abort_ud)) || saves_is_mounted(uid, save->title_id, save->is_ps5)) {
         if (err_buf) snprintf(err_buf, err_sz, "Save está em uso no momento; aguarde liberar.");
@@ -637,7 +698,11 @@ bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char
 
     FileList fl;
     fl_init(&fl);
-    collect_save_files(uid, save->title_id, save->is_ps5, &fl);
+    if (!collect_save_files(uid, save->title_id, save->is_ps5, &fl)) {
+        fl_free(&fl);
+        if (err_buf) snprintf(err_buf, err_sz, "Erro ao enumerar arquivos do save local.");
+        return false;
+    }
     if (fl.count == 0) {
         fl_free(&fl);
         if (err_buf) snprintf(err_buf, err_sz, "Nenhum arquivo de save encontrado localmente.");
@@ -645,8 +710,10 @@ bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char
     }
 
     uint64_t total_bytes = 0;
+    int64_t latest_mtime = 0;
     for (size_t i = 0; i < fl.count; i++) {
         total_bytes += fl.items[i].size;
+        if (fl.items[i].mtime > latest_mtime) latest_mtime = fl.items[i].mtime;
     }
 
     if (!saves_check_free_space(SMS_DATA_DIR, total_bytes + (16ULL * 1024 * 1024))) {
@@ -799,31 +866,44 @@ bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char
 
     if (!ok) {
         remove(zip_path);
-    } else if (cb) {
-        cb("Empacotando save...", total_bytes, total_bytes, ud);
+    } else {
+        if (out_total_size) *out_total_size = total_bytes;
+        if (out_latest_mtime) *out_latest_mtime = latest_mtime;
+        if (cb) cb("Empacotando save...", total_bytes, total_bytes, ud);
     }
     return ok;
 }
 
-bool saves_pack_zip(const char *uid, const LocalSave *save, const char *zip_path,
-                    ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
-    return saves_pack_zip_with_hash(uid, save, zip_path, NULL, NULL, NULL, cb, ud, err_buf, err_sz);
+bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char *zip_path,
+                              char out_sha256[65],
+                              AbortCheckCb abort_cb, void *abort_ud,
+                              ProgressCb cb, void *ud,
+                              char *err_buf, size_t err_sz) {
+    return saves_pack_zip_with_meta(uid, save, zip_path, out_sha256, NULL, NULL,
+                                    abort_cb, abort_ud, cb, ud, err_buf, err_sz);
 }
 
-static void mkdir_p(const char *path) {
+bool saves_pack_zip(const char *uid, const LocalSave *save, const char *zip_path,
+                    ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
+    return saves_pack_zip_with_meta(uid, save, zip_path, NULL, NULL, NULL,
+                                    NULL, NULL, cb, ud, err_buf, err_sz);
+}
+
+static void mkdir_p_mode(const char *path, mode_t mode) {
     char tmp[512];
     snprintf(tmp, sizeof(tmp), "%s", path);
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            mkdir(tmp, 0700);
+            mkdir(tmp, mode);
             *p = '/';
         }
     }
-    mkdir(tmp, 0700);
+    mkdir(tmp, mode);
 }
 
-static bool is_safe_rel_path(const char *p, const char *title_id, bool is_ps5) {
+static bool is_safe_rel_path(const char *p, const char *title_id, bool is_ps5, bool *out_is_data) {
+    if (out_is_data) *out_is_data = false;
     if (!p || p[0] == '\0' || p[0] == '/') return false;
     if (strstr(p, "..") != NULL || strchr(p, '\\') != NULL) return false;
 
@@ -837,8 +917,13 @@ static bool is_safe_rel_path(const char *p, const char *title_id, bool is_ps5) {
     }
     size_t l1 = strlen(p1);
     size_t l2 = strlen(p2);
-    if (strncmp(p, p1, l1) == 0 && p[l1] != '\0') return true;
-    if (strncmp(p, p2, l2) == 0 && p[l2] != '\0') return true;
+    if (strncmp(p, p1, l1) == 0 && p[l1] != '\0') {
+        if (out_is_data) *out_is_data = true;
+        return true;
+    }
+    if (strncmp(p, p2, l2) == 0 && p[l2] != '\0') {
+        return true;
+    }
     return false;
 }
 
@@ -847,10 +932,55 @@ static bool dir_exists(const char *path) {
     return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
 }
 
-bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
-                      const char *zip_path, bool make_safety_backup,
-                      const char *expected_sha256, int64_t fallback_mtime,
-                      ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
+void saves_recover_incomplete_restores(void) {
+    UserProfile users[SMS_MAX_USERS];
+    int ucount = saves_list_users(users, SMS_MAX_USERS);
+    for (int u = 0; u < ucount; u++) {
+        char home[128];
+        snprintf(home, sizeof(home), "/user/home/%s", users[u].uid);
+        DIR *d = opendir(home);
+        if (!d) continue;
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            if (strncmp(ent->d_name, ".sms_old_", 9) != 0) continue;
+            const char *tid = ent->d_name + 9;
+            if (!saves_is_valid_title_id(tid)) continue;
+            bool is_ps5 = (strncmp(tid, "PPSA", 4) == 0);
+            const char *data_base = is_ps5 ? "savedata_prospero" : "savedata";
+            const char *meta_base = is_ps5 ? "savedata_prospero_meta/user" : "savedata_meta/user";
+
+            char old_root[256], old_data[512], old_meta[512], live_data[512], live_meta[512];
+            snprintf(old_root,  sizeof(old_root),  "%s/%s", home, ent->d_name);
+            snprintf(old_data,  sizeof(old_data),  "%s/data", old_root);
+            snprintf(old_meta,  sizeof(old_meta),  "%s/meta", old_root);
+            snprintf(live_data, sizeof(live_data), "%s/%s/%s", home, data_base, tid);
+            snprintf(live_meta, sizeof(live_meta), "%s/%s/%s", home, meta_base, tid);
+
+            /* Only restore old backup if live_data was left missing by an interrupted swap */
+            if (!dir_exists(live_data) && dir_exists(old_data)) {
+                rename(old_data, live_data);
+                if (!dir_exists(live_meta) && dir_exists(old_meta)) {
+                    rename(old_meta, live_meta);
+                }
+            }
+            if (dir_exists(live_data)) {
+                remove_dir_recursive(old_root);
+            }
+        }
+        closedir(d);
+    }
+}
+
+bool saves_unpack_zip_ex(const char *uid, const char *title_id, bool is_ps5,
+                         const char *zip_path, bool make_safety_backup,
+                         const char *expected_sha256, int64_t fallback_mtime,
+                         AbortCheckCb abort_cb, void *abort_ud,
+                         ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
+    if (!is_hex_uid(uid) || !saves_is_valid_title_id(title_id)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Identificador de usuário ou jogo inválido.");
+        return false;
+    }
+
     mz_zip_archive zip;
     memset(&zip, 0, sizeof(zip));
     if (!mz_zip_reader_init_file(&zip, zip_path, 0)) {
@@ -859,8 +989,15 @@ bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
     }
 
     mz_uint n = mz_zip_reader_get_num_files(&zip);
+    if (n > SMS_MAX_ZIP_FILES) {
+        mz_zip_reader_end(&zip);
+        if (err_buf) snprintf(err_buf, err_sz, "ZIP rejeitado: excesso de arquivos internos.");
+        return false;
+    }
+
     uint64_t total_uncomp = 0;
     int valid_files = 0;
+    bool has_data_files = false;
     for (mz_uint i = 0; i < n; i++) {
         mz_zip_archive_file_stat st;
         if (!mz_zip_reader_file_stat(&zip, i, &st)) {
@@ -869,57 +1006,89 @@ bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
             return false;
         }
         if (mz_zip_reader_is_file_a_directory(&zip, i)) continue;
-        if (!is_safe_rel_path(st.m_filename, title_id, is_ps5)) {
+        bool is_data = false;
+        if (!is_safe_rel_path(st.m_filename, title_id, is_ps5, &is_data)) {
             mz_zip_reader_end(&zip);
             if (err_buf) snprintf(err_buf, err_sz, "ZIP rejeitado: caminho interno não pertence a este jogo.");
             return false;
         }
-        total_uncomp += (uint64_t)st.m_uncomp_size;
+        uint64_t sz = (uint64_t)st.m_uncomp_size;
+        if (sz > SMS_MAX_ZIP_UNCOMP || total_uncomp > SMS_MAX_ZIP_UNCOMP - sz) {
+            mz_zip_reader_end(&zip);
+            if (err_buf) snprintf(err_buf, err_sz, "ZIP rejeitado: tamanho descomprimido excede o limite de segurança.");
+            return false;
+        }
+        total_uncomp += sz;
+        if (is_data) has_data_files = true;
         valid_files++;
     }
 
-    if (valid_files == 0) {
+    if (valid_files == 0 || !has_data_files) {
         mz_zip_reader_end(&zip);
-        if (err_buf) snprintf(err_buf, err_sz, "O arquivo ZIP na nuvem não contém dados de save.");
+        if (err_buf) snprintf(err_buf, err_sz, "O arquivo ZIP na nuvem não contém dados principais de save.");
         return false;
     }
 
     char home[128];
     snprintf(home, sizeof(home), "/user/home/%s", uid);
-    if (!saves_check_free_space(home, total_uncomp + (16ULL * 1024 * 1024))) {
+
+    uint64_t existing_bytes = 0;
+    bool has_existing = false;
+    {
+        FileList existing;
+        fl_init(&existing);
+        if (collect_save_files(uid, title_id, is_ps5, &existing)) {
+            has_existing = (existing.count > 0);
+            for (size_t i = 0; i < existing.count; i++) existing_bytes += existing.items[i].size;
+        }
+        fl_free(&existing);
+    }
+
+    uint64_t needed_bytes = total_uncomp + (make_safety_backup && has_existing ? existing_bytes : 0ULL) + (32ULL * 1024 * 1024);
+    if (!saves_check_free_space(home, needed_bytes)) {
         mz_zip_reader_end(&zip);
         if (err_buf) snprintf(err_buf, err_sz, "Espaço livre insuficiente no PS5 para restaurar este save.");
         return false;
     }
 
     /* Mandatory safety backup before touching live save */
-    if (make_safety_backup) {
-        FileList existing;
-        fl_init(&existing);
-        collect_save_files(uid, title_id, is_ps5, &existing);
-        bool has_existing = (existing.count > 0);
-        fl_free(&existing);
-
-        if (has_existing) {
-            LocalSave cur;
-            memset(&cur, 0, sizeof(cur));
-            snprintf(cur.title_id, sizeof(cur.title_id), "%s", title_id);
-            cur.is_ps5 = is_ps5;
-            char bkp_path[256];
-            snprintf(bkp_path, sizeof(bkp_path), "%s/%s_%s_%lld.zip",
-                     SMS_BACKUP_DIR, uid, title_id, (long long)time(NULL));
-            if (cb) cb("Criando backup local de segurança...", 0, 0, ud);
-            char bkp_err[128] = {0};
-            if (!saves_pack_zip(uid, &cur, bkp_path, NULL, NULL, bkp_err, sizeof(bkp_err))) {
-                mz_zip_reader_end(&zip);
-                if (err_buf) {
-                    snprintf(err_buf, err_sz, "Restauração cancelada: falha no backup de segurança (%s).",
-                             bkp_err[0] ? bkp_err : "erro de disco");
-                }
-                return false;
+    if (make_safety_backup && has_existing) {
+        LocalSave cur;
+        memset(&cur, 0, sizeof(cur));
+        snprintf(cur.title_id, sizeof(cur.title_id), "%s", title_id);
+        cur.is_ps5 = is_ps5;
+        char bkp_path[256];
+        snprintf(bkp_path, sizeof(bkp_path), "%s/%s_%s_%lld.zip",
+                 SMS_BACKUP_DIR, uid, title_id, (long long)time(NULL));
+        if (cb) cb("Criando backup local de segurança...", 0, 0, ud);
+        char bkp_err[128] = {0};
+        if (!saves_pack_zip(uid, &cur, bkp_path, NULL, NULL, bkp_err, sizeof(bkp_err))) {
+            mz_zip_reader_end(&zip);
+            if (err_buf) {
+                snprintf(err_buf, err_sz, "Restauração cancelada: falha no backup de segurança (%s).",
+                         bkp_err[0] ? bkp_err : "erro de disco");
             }
-            saves_prune_backups(uid, title_id, 3);
+            return false;
         }
+        saves_prune_backups(uid, title_id, 3);
+    }
+
+    const char *data_base = is_ps5 ? "savedata_prospero" : "savedata";
+    const char *meta_base = is_ps5 ? "savedata_prospero_meta/user" : "savedata_meta/user";
+
+    char parent_data[512], parent_meta[512], live_data[512], live_meta[512];
+    snprintf(parent_data, sizeof(parent_data), "%s/%s", home, data_base);
+    snprintf(live_data,   sizeof(live_data),   "%s/%s/%s", home, data_base, title_id);
+    snprintf(parent_meta, sizeof(parent_meta), "%s/%s", home, meta_base);
+    snprintf(live_meta,   sizeof(live_meta),   "%s/%s/%s", home, meta_base, title_id);
+
+    /* Preserve parent directory permissions (fallback 0755 / 0644) */
+    mode_t dir_mode = 0755;
+    mode_t file_mode = 0644;
+    struct stat p_st;
+    if (stat(parent_data, &p_st) == 0 && S_ISDIR(p_st.st_mode)) {
+        dir_mode = (p_st.st_mode & 0777) | 0700;
+        file_mode = (dir_mode & 0666) | 0600;
     }
 
     /* Extract into staging directory on the same filesystem for atomic swap */
@@ -928,8 +1097,14 @@ bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
     snprintf(stage_root, sizeof(stage_root), "%s/.sms_stage_%s", home, title_id);
     snprintf(old_root, sizeof(old_root), "%s/.sms_old_%s", home, title_id);
     remove_dir_recursive(stage_root);
+    /* Never wipe an existing .sms_old_ if live_data is missing (previous crash recovery) */
+    if (dir_exists(old_root) && !dir_exists(live_data)) {
+        mz_zip_reader_end(&zip);
+        if (err_buf) snprintf(err_buf, err_sz, "Restauração anterior interrompida detectada; reinicie o app para recuperar.");
+        return false;
+    }
     remove_dir_recursive(old_root);
-    mkdir_p(stage_root);
+    mkdir_p_mode(stage_root, dir_mode);
 
     bool ok = true;
     uint64_t done_bytes = 0;
@@ -945,14 +1120,19 @@ bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
         if (mz_zip_reader_is_file_a_directory(&zip, i)) continue;
 
         char dst[512];
-        snprintf(dst, sizeof(dst), "%s/%s", stage_root, st.m_filename);
+        int dn = snprintf(dst, sizeof(dst), "%s/%s", stage_root, st.m_filename);
+        if (dn < 0 || (size_t)dn >= sizeof(dst)) {
+            ok = false;
+            if (err_buf) snprintf(err_buf, err_sz, "Caminho de arquivo muito longo no ZIP.");
+            break;
+        }
 
         char parent[512];
         snprintf(parent, sizeof(parent), "%s", dst);
         char *slash = strrchr(parent, '/');
         if (slash) {
             *slash = '\0';
-            mkdir_p(parent);
+            mkdir_p_mode(parent, dir_mode);
         }
 
         if (!mz_zip_reader_extract_to_file(&zip, i, dst, 0)) {
@@ -960,13 +1140,11 @@ bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
             if (err_buf) snprintf(err_buf, err_sz, "Falha ao extrair arquivo do ZIP (espaço insuficiente?).");
             break;
         }
-        chmod(dst, 0600);
+        chmod(dst, file_mode);
+        fsync_file_path(dst);
 
-        /* Preserve original mtime to avoid false LOCAL_NEWER and auto-sync loops */
-        int64_t mt = (int64_t)st.m_time;
-        if (mt <= 1577836800LL && fallback_mtime > 1577836800LL) {
-            mt = fallback_mtime;
-        }
+        /* Always prefer UTC fallback_mtime from manifest to avoid ZIP DOS-time timezone skew */
+        int64_t mt = (fallback_mtime > 1577836800LL) ? fallback_mtime : (int64_t)st.m_time;
         if (mt > 1577836800LL) {
             struct timeval tv[2];
             tv[0].tv_sec = (time_t)mt;
@@ -1000,28 +1178,38 @@ bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
         }
     }
 
+    /* Re-validate immediately before critical swap that game wasn't launched / save wasn't mounted */
+    if ((abort_cb && abort_cb(abort_ud)) || saves_is_mounted(uid, title_id, is_ps5)) {
+        remove_dir_recursive(stage_root);
+        if (err_buf) {
+            snprintf(err_buf, err_sz, "O jogo foi aberto ou o save está em uso; restauração cancelada com segurança.");
+        }
+        return false;
+    }
+
     /* Atomic directory swap for data + meta with rollback on failure */
     if (cb) cb("Aplicando save restaurado...", 0, 0, ud);
 
-    const char *data_base = is_ps5 ? "savedata_prospero" : "savedata";
-    const char *meta_base = is_ps5 ? "savedata_prospero_meta/user" : "savedata_meta/user";
+    char stage_data[512], old_data[512];
+    char stage_meta[512], old_meta[512];
 
-    char live_data[512], stage_data[512], old_data[512], parent_data[512];
-    char live_meta[512], stage_meta[512], old_meta[512], parent_meta[512];
-
-    snprintf(parent_data, sizeof(parent_data), "%s/%s", home, data_base);
-    snprintf(live_data,   sizeof(live_data),   "%s/%s/%s", home, data_base, title_id);
     snprintf(stage_data,  sizeof(stage_data),  "%s/%s/%s", stage_root, data_base, title_id);
     snprintf(old_data,    sizeof(old_data),    "%s/data", old_root);
 
-    snprintf(parent_meta, sizeof(parent_meta), "%s/%s", home, meta_base);
-    snprintf(live_meta,   sizeof(live_meta),   "%s/%s/%s", home, meta_base, title_id);
     snprintf(stage_meta,  sizeof(stage_meta),  "%s/%s/%s", stage_root, meta_base, title_id);
     snprintf(old_meta,    sizeof(old_meta),    "%s/meta", old_root);
 
-    mkdir_p(old_root);
-    mkdir_p(parent_data);
-    mkdir_p(parent_meta);
+    if (!dir_exists(stage_data)) {
+        remove_dir_recursive(stage_root);
+        if (err_buf) snprintf(err_buf, err_sz, "Pasta de dados ausente no ZIP; save local preservado.");
+        return false;
+    }
+
+    mkdir_p_mode(old_root, dir_mode);
+    mkdir_p_mode(parent_data, dir_mode);
+    mkdir_p_mode(parent_meta, dir_mode);
+    fsync_dir_path(stage_data);
+    if (dir_exists(stage_meta)) fsync_dir_path(stage_meta);
 
     bool moved_old_data = false, moved_new_data = false;
     bool moved_old_meta = false;
@@ -1033,22 +1221,23 @@ bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
             moved_old_data = true;
         }
     }
-    if (ok && dir_exists(stage_data)) {
+    if (ok) {
         if (rename(stage_data, live_data) != 0) {
             ok = false;
         } else {
             moved_new_data = true;
         }
     }
-    if (ok && dir_exists(live_meta)) {
-        if (rename(live_meta, old_meta) != 0) {
-            ok = false;
-        } else {
-            moved_old_meta = true;
-        }
-    }
+    /* Only replace live_meta if stage_meta actually exists in the ZIP */
     if (ok && dir_exists(stage_meta)) {
-        if (rename(stage_meta, live_meta) != 0) {
+        if (dir_exists(live_meta)) {
+            if (rename(live_meta, old_meta) != 0) {
+                ok = false;
+            } else {
+                moved_old_meta = true;
+            }
+        }
+        if (ok && rename(stage_meta, live_meta) != 0) {
             ok = false;
         }
     }
@@ -1071,7 +1260,18 @@ bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
         return false;
     }
 
+    fsync_dir_path(parent_data);
+    fsync_dir_path(parent_meta);
     remove_dir_recursive(old_root);
     remove_dir_recursive(stage_root);
     return true;
+}
+
+bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
+                      const char *zip_path, bool make_safety_backup,
+                      const char *expected_sha256, int64_t fallback_mtime,
+                      ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
+    return saves_unpack_zip_ex(uid, title_id, is_ps5, zip_path, make_safety_backup,
+                               expected_sha256, fallback_mtime, NULL, NULL,
+                               cb, ud, err_buf, err_sz);
 }

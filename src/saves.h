@@ -26,6 +26,8 @@ typedef struct {
 typedef void (*ProgressCb)(const char *stage, uint64_t done, uint64_t total, void *ud);
 typedef bool (*AbortCheckCb)(void *ud);
 
+bool saves_is_valid_title_id(const char *name);
+void saves_recover_incomplete_restores(void);
 int saves_list_users(UserProfile *out, int max_users);
 int saves_scan_user(const char *uid, LocalSave *out, int max_saves);
 bool saves_check_free_space(const char *path, uint64_t required_bytes);
@@ -42,10 +44,21 @@ bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char
                               AbortCheckCb abort_cb, void *abort_ud,
                               ProgressCb cb, void *ud,
                               char *err_buf, size_t err_sz);
+bool saves_pack_zip_with_meta(const char *uid, const LocalSave *save, const char *zip_path,
+                              char out_sha256[65],
+                              uint64_t *out_total_size, int64_t *out_latest_mtime,
+                              AbortCheckCb abort_cb, void *abort_ud,
+                              ProgressCb cb, void *ud,
+                              char *err_buf, size_t err_sz);
 bool saves_unpack_zip(const char *uid, const char *title_id, bool is_ps5,
                       const char *zip_path, bool make_safety_backup,
                       const char *expected_sha256, int64_t fallback_mtime,
                       ProgressCb cb, void *ud, char *err_buf, size_t err_sz);
+bool saves_unpack_zip_ex(const char *uid, const char *title_id, bool is_ps5,
+                         const char *zip_path, bool make_safety_backup,
+                         const char *expected_sha256, int64_t fallback_mtime,
+                         AbortCheckCb abort_cb, void *abort_ud,
+                         ProgressCb cb, void *ud, char *err_buf, size_t err_sz);
 void saves_resolve_title_name(const char *title_id, char *out, size_t out_sz);
 
 #endif
