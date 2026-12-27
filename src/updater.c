@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <errno.h>
 #include <mbedtls/sha256.h>
 #include <netinet/in.h>
 #include <stdio.h>
@@ -18,18 +19,14 @@
 
 #define SMS_MAX_ELF_BYTES (16ULL * 1024 * 1024)
 #define SMS_MIN_ELF_BYTES (64ULL * 1024)
+#define SMS_UPD_IO_BUF    32768
 
 static bool is_allowed_update_host(const char *host) {
     if (!host || !host[0]) return false;
-    if (strcmp(host, "github.com") == 0) return true;
-    if (strcmp(host, "raw.githubusercontent.com") == 0) return true;
-    if (strcmp(host, "objects.githubusercontent.com") == 0) return true;
-    size_t len = strlen(host);
-    const char *s1 = ".github.com";
-    const char *s2 = ".githubusercontent.com";
-    if (len > strlen(s1) && strcmp(host + len - strlen(s1), s1) == 0) return true;
-    if (len > strlen(s2) && strcmp(host + len - strlen(s2), s2) == 0) return true;
-    return false;
+    return strcmp(host, "github.com") == 0 ||
+           strcmp(host, "raw.githubusercontent.com") == 0 ||
+           strcmp(host, "objects.githubusercontent.com") == 0 ||
+           strcmp(host, "release-assets.githubusercontent.com") == 0;
 }
 
 static void parse_semver(const char *s, int *maj, int *min, int *pat) {
@@ -172,16 +169,22 @@ static bool compute_file_sha256(const char *path, char out_hex[65]) {
     FILE *f = fopen(path, "rb");
     if (!f) return false;
 
+    unsigned char *buf = (unsigned char *)malloc(SMS_UPD_IO_BUF);
+    if (!buf) {
+        fclose(f);
+        return false;
+    }
+
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     mbedtls_sha256_starts(&ctx, 0);
 
-    unsigned char buf[32768];
     size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+    while ((n = fread(buf, 1, SMS_UPD_IO_BUF, f)) > 0) {
         mbedtls_sha256_update(&ctx, buf, n);
     }
     bool ferr = ferror(f) != 0;
+    free(buf);
     fclose(f);
     if (ferr) {
         mbedtls_sha256_free(&ctx);
@@ -209,19 +212,27 @@ static bool copy_file_bytes(const char *src, const char *dst) {
         fclose(in);
         return false;
     }
-    unsigned char buf[32768];
+    unsigned char *buf = (unsigned char *)malloc(SMS_UPD_IO_BUF);
+    if (!buf) {
+        fclose(out);
+        fclose(in);
+        remove(dst);
+        return false;
+    }
     size_t n;
     bool ok = true;
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+    while ((n = fread(buf, 1, SMS_UPD_IO_BUF, in)) > 0) {
         if (fwrite(buf, 1, n, out) != n) {
             ok = false;
             break;
         }
     }
     if (ferror(in)) ok = false;
-    if (ok) fflush(out);
-    fclose(out);
+    if (ok && fflush(out) != 0) ok = false;
+    if (ok && fsync(fileno(out)) != 0) ok = false;
+    if (fclose(out) != 0) ok = false;
     fclose(in);
+    free(buf);
     if (!ok) remove(dst);
     return ok;
 }
@@ -253,14 +264,24 @@ static bool trigger_local_elfldr(const char *elf_path) {
         return false;
     }
 
-    unsigned char buf[32768];
+    unsigned char *buf = (unsigned char *)malloc(SMS_UPD_IO_BUF);
+    if (!buf) {
+        fclose(f);
+        close(fd);
+        return false;
+    }
     size_t n;
     bool ok = true;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+    while ((n = fread(buf, 1, SMS_UPD_IO_BUF, f)) > 0) {
         size_t sent = 0;
         while (sent < n) {
             ssize_t w = send(fd, buf + sent, n - sent, 0);
-            if (w <= 0) {
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                ok = false;
+                break;
+            }
+            if (w == 0) {
                 ok = false;
                 break;
             }
@@ -268,6 +289,8 @@ static bool trigger_local_elfldr(const char *elf_path) {
         }
         if (!ok) break;
     }
+    if (ferror(f)) ok = false;
+    free(buf);
     fclose(f);
     shutdown(fd, SHUT_WR);
     close(fd);
@@ -309,6 +332,10 @@ bool updater_apply(const UpdateInfo *info, bool *out_restarted,
         if (err_buf) snprintf(err_buf, err_sz, "URL de atualização ausente.");
         return false;
     }
+    if (!is_hex64(info->sha256)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Checksum SHA-256 ausente ou inválido; atualização recusada por segurança.");
+        return false;
+    }
 
     char tmp_path[256];
     snprintf(tmp_path, sizeof(tmp_path), "%s/Save-My-Saves.elf.new", SMS_TMP_DIR);
@@ -341,17 +368,6 @@ bool updater_apply(const UpdateInfo *info, bool *out_restarted,
         return false;
     }
 
-    /* Verify SHA-256 if provided in catalog */
-    if (is_hex64(info->sha256)) {
-        if (cb) cb("Verificando integridade (SHA-256)...", 0, 0, ud);
-        char actual[65] = {0};
-        if (!compute_file_sha256(tmp_path, actual) || strcasecmp(actual, info->sha256) != 0) {
-            remove(tmp_path);
-            if (err_buf) snprintf(err_buf, err_sz, "Falha na verificação SHA-256 da atualização.");
-            return false;
-        }
-    }
-
     if (cb) cb("Instalando atualização...", 0, 0, ud);
     mkdir("/data/pldmgr", 0755);
     mkdir("/data/pldmgr/payloads", 0755);
@@ -370,6 +386,15 @@ bool updater_apply(const UpdateInfo *info, bool *out_restarted,
     }
     remove(tmp_path);
     chmod(stage_dst, 0755);
+
+    /* Verify mandatory SHA-256 on staged binary right before atomic rename (avoids TOCTOU) */
+    if (cb) cb("Verificando integridade (SHA-256)...", 0, 0, ud);
+    char actual[65] = {0};
+    if (!compute_file_sha256(stage_dst, actual) || strcasecmp(actual, info->sha256) != 0) {
+        remove(stage_dst);
+        if (err_buf) snprintf(err_buf, err_sz, "Falha na verificação SHA-256 da atualização.");
+        return false;
+    }
 
     struct stat cur_st;
     bool had_old = (stat(SMS_ELF_INSTALL_PATH, &cur_st) == 0);
