@@ -301,6 +301,34 @@ static App g_app;
 static pthread_mutex_t g_http_cnt_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_http_active_clients = 0;
 
+static inline bool app_is_en_locked(const App *app) {
+    return strcmp(app->cfg.language, "en-US") == 0;
+}
+
+static bool app_is_en(App *app) {
+    pthread_mutex_lock(&app->mu);
+    bool en = app_is_en_locked(app);
+    pthread_mutex_unlock(&app->mu);
+    return en;
+}
+
+static inline const char *tr(bool en, const char *pt, const char *en_s) {
+    return en ? en_s : pt;
+}
+
+static const char *tr_stage(bool en, const char *stage) {
+    if (!en || !stage) return stage ? stage : "";
+    if (strcmp(stage, "Iniciando...") == 0) return "Starting...";
+    if (strcmp(stage, "Empacotando save...") == 0) return "Packing save...";
+    if (strcmp(stage, "Enviando para o Google Drive...") == 0) return "Uploading to Google Drive...";
+    if (strcmp(stage, "Baixando do Google Drive...") == 0) return "Downloading from Google Drive...";
+    if (strcmp(stage, "Atualizando índice na nuvem...") == 0) return "Updating cloud index...";
+    if (strcmp(stage, "Preparando pasta savemysaves-ps5 no Drive...") == 0) return "Preparing savemysaves-ps5 folder on Drive...";
+    if (strcmp(stage, "Verificando integridade (SHA-256)...") == 0) return "Verifying integrity (SHA-256)...";
+    if (strcmp(stage, "Aguardando o sistema liberar o save...") == 0) return "Waiting for system to release save...";
+    return stage;
+}
+
 static const char *sync_state_key(SyncState st) {
     switch (st) {
         case SYNC_LOCAL_ONLY:  return "LOCAL_ONLY";
@@ -450,9 +478,12 @@ static void *worker_thread(void *arg) {
         CloudManifest *cm = (CloudManifest *)calloc(1, sizeof(CloudManifest));
         if (!cm) {
             pthread_mutex_lock(&app->mu);
+            bool en = app_is_en_locked(app);
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title), "Erro de memória");
-            snprintf(app->modal_msg, sizeof(app->modal_msg), "Memória insuficiente ao consultar o Google Drive.");
+            snprintf(app->modal_title, sizeof(app->modal_title), "%s", tr(en, "Erro de memória", "Memory error"));
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                     tr(en, "Memória insuficiente ao consultar o Google Drive.",
+                            "Insufficient memory while checking Google Drive."));
             app->busy = false;
             pthread_mutex_unlock(&app->mu);
             return NULL;
@@ -460,6 +491,7 @@ static void *worker_thread(void *arg) {
         bool ok = gdrive_load_manifest(&cfg_snap, uid, uname, cm, err, sizeof(err));
         bool need_save = false;
         pthread_mutex_lock(&app->mu);
+        bool en = app_is_en_locked(app);
         need_save = merge_cfg_tokens_locked(app, &cfg_snap, agen);
         if (ok && app->auth_gen == agen) {
             app->manifest = *cm;
@@ -471,15 +503,24 @@ static void *worker_thread(void *arg) {
                     }
                 }
             }
-            snprintf(app->status_bar, sizeof(app->status_bar),
-                     cm->count == 1 ? "Nuvem verificada (1 save no Google Drive)."
-                                    : "Nuvem verificada (%d saves no Google Drive).",
-                     cm->count);
+            if (en) {
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         cm->count == 1 ? "Cloud checked (1 save on Google Drive)."
+                                        : "Cloud checked (%d saves on Google Drive).",
+                         cm->count);
+            } else {
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         cm->count == 1 ? "Nuvem verificada (1 save no Google Drive)."
+                                        : "Nuvem verificada (%d saves no Google Drive).",
+                         cm->count);
+            }
             app->modal[0] = '\0';
         } else if (!ok) {
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title), "Erro ao conectar ao Google Drive");
-            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s", err[0] ? err : "Não foi possível consultar a nuvem.");
+            snprintf(app->modal_title, sizeof(app->modal_title), "%s",
+                     tr(en, "Erro ao conectar ao Google Drive", "Failed to connect to Google Drive"));
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                     err[0] ? err : tr(en, "Não foi possível consultar a nuvem.", "Could not reach Google Drive."));
         }
         app->busy = false;
         pthread_mutex_unlock(&app->mu);
@@ -509,15 +550,19 @@ static void *worker_thread(void *arg) {
         pthread_mutex_unlock(&app->mu);
 
         bool ok = false;
+        bool en_one = app_is_en(app);
         if (is_title_running(item.title_id)) {
             snprintf(err, sizeof(err),
                      job == JOB_UPLOAD_ONE
-                         ? "Feche o jogo %s antes de enviar o save para evitar corrupção!"
-                         : "Feche o jogo %s antes de restaurar o save!",
+                         ? tr(en_one, "Feche o jogo %s antes de enviar o save para evitar corrupção!",
+                                      "Close %s before uploading the save to prevent corruption!")
+                         : tr(en_one, "Feche o jogo %s antes de restaurar o save!",
+                                      "Close %s before restoring the save!"),
                      item.title_name);
         } else if (!saves_wait_if_mounted(uid, item.title_id, item.is_ps5, 20, job_progress, app)) {
             snprintf(err, sizeof(err),
-                     "O save de %s ainda está em uso pelo sistema. Tente novamente em instantes.",
+                     tr(en_one, "O save de %s ainda está em uso pelo sistema. Tente novamente em instantes.",
+                                "The save for %s is still in use by the system. Try again shortly."),
                      item.title_name);
         } else if (job == JOB_UPLOAD_ONE) {
             UploadGuard guard;
@@ -543,6 +588,7 @@ static void *worker_thread(void *arg) {
 
         bool need_save = false;
         pthread_mutex_lock(&app->mu);
+        bool en = app_is_en_locked(app);
         need_save = merge_cfg_tokens_locked(app, &cfg_snap, agen);
         if (ok) {
             if (job == JOB_UPLOAD_ONE && app->auth_gen == agen) {
@@ -554,16 +600,26 @@ static void *worker_thread(void *arg) {
             app->progress_files_done = 1;
             app->cfg.last_sync_at = (int64_t)time(NULL);
             need_save = true;
-            snprintf(app->status_bar, sizeof(app->status_bar),
-                     "%s: %s com sucesso!",
-                     item.title_name,
-                     job == JOB_UPLOAD_ONE ? "envio concluído" : "restauração concluída");
+            if (en) {
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         "%s: %s successfully!",
+                         item.title_name,
+                         job == JOB_UPLOAD_ONE ? "uploaded" : "restored");
+            } else {
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         "%s: %s com sucesso!",
+                         item.title_name,
+                         job == JOB_UPLOAD_ONE ? "envio concluído" : "restauração concluída");
+            }
             app->modal[0] = '\0';
         } else {
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title),
-                     job == JOB_UPLOAD_ONE ? "Falha ao Enviar Save" : "Falha ao Baixar Save");
-            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s", err[0] ? err : "Erro desconhecido.");
+            snprintf(app->modal_title, sizeof(app->modal_title), "%s",
+                     job == JOB_UPLOAD_ONE
+                         ? tr(en, "Falha ao Enviar Save", "Failed to Upload Save")
+                         : tr(en, "Falha ao Baixar Save", "Failed to Download Save"));
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                     err[0] ? err : tr(en, "Erro desconhecido.", "Unknown error."));
         }
         app->busy = false;
         pthread_mutex_unlock(&app->mu);
@@ -648,10 +704,17 @@ static void *worker_thread(void *arg) {
 
             err[0] = '\0';
             bool ok = false;
+            bool en_b = app_is_en(app);
             if (is_title_running(item.title_id)) {
-                snprintf(err, sizeof(err), "Jogo %s está aberto (ignorado por segurança).", item.title_name);
+                snprintf(err, sizeof(err),
+                         tr(en_b, "Jogo %s está aberto (ignorado por segurança).",
+                                  "Game %s is running (skipped for safety)."),
+                         item.title_name);
             } else if (!saves_wait_if_mounted(uid, item.title_id, item.is_ps5, 20, job_progress, app)) {
-                snprintf(err, sizeof(err), "Save de %s está em uso pelo sistema (ignorado).", item.title_name);
+                snprintf(err, sizeof(err),
+                         tr(en_b, "Save de %s está em uso pelo sistema (ignorado).",
+                                  "Save for %s is in use by the system (skipped)."),
+                         item.title_name);
             } else if (list_mode[k] == 1) {
                 UploadGuard guard;
                 memset(&guard, 0, sizeof(guard));
@@ -691,6 +754,7 @@ static void *worker_thread(void *arg) {
 
         bool need_save = false;
         pthread_mutex_lock(&app->mu);
+        bool en = app_is_en_locked(app);
         need_save = merge_cfg_tokens_locked(app, &cfg_snap, agen);
         if (synced > 0 && app->auth_gen == agen) {
             app->manifest = *cm;
@@ -699,25 +763,44 @@ static void *worker_thread(void *arg) {
             need_save = true;
         }
         if (to_process == 0) {
-            snprintf(app->status_bar, sizeof(app->status_bar),
-                     "Nenhum save pendente para processar.");
+            snprintf(app->status_bar, sizeof(app->status_bar), "%s",
+                     tr(en, "Nenhum save pendente para processar.", "No pending saves to process."));
             app->modal[0] = '\0';
         } else if (failed > 0) {
-            snprintf(app->status_bar, sizeof(app->status_bar),
-                     "Concluído com avisos: %d %s, %d %s.",
-                     synced, synced == 1 ? "processado" : "processados",
-                     failed, failed == 1 ? "erro" : "erros");
-            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title), "Sincronização concluída com avisos");
-            snprintf(app->modal_msg, sizeof(app->modal_msg),
-                     "%d %s com sucesso e %d com falha.\nÚltimo aviso: %s",
-                     synced, synced == 1 ? "save processado" : "saves processados",
-                     failed, last_err[0] ? last_err : "erro de comunicação ou disco.");
+            if (en) {
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         "Done with warnings: %d processed, %d %s.",
+                         synced, failed, failed == 1 ? "error" : "errors");
+                snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+                snprintf(app->modal_title, sizeof(app->modal_title), "Sync completed with warnings");
+                snprintf(app->modal_msg, sizeof(app->modal_msg),
+                         "%d %s succeeded and %d failed.\nLast notice: %s",
+                         synced, synced == 1 ? "save" : "saves",
+                         failed, last_err[0] ? last_err : "network or disk error.");
+            } else {
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         "Concluído com avisos: %d %s, %d %s.",
+                         synced, synced == 1 ? "processado" : "processados",
+                         failed, failed == 1 ? "erro" : "erros");
+                snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+                snprintf(app->modal_title, sizeof(app->modal_title), "Sincronização concluída com avisos");
+                snprintf(app->modal_msg, sizeof(app->modal_msg),
+                         "%d %s com sucesso e %d com falha.\nÚltimo aviso: %s",
+                         synced, synced == 1 ? "save processado" : "saves processados",
+                         failed, last_err[0] ? last_err : "erro de comunicação ou disco.");
+            }
         } else {
-            snprintf(app->status_bar, sizeof(app->status_bar),
-                     synced == 1 ? "Concluído: 1 save processado com sucesso."
-                                 : "Concluído: %d saves processados com sucesso.",
-                     synced);
+            if (en) {
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         synced == 1 ? "Done: 1 save processed successfully."
+                                     : "Done: %d saves processed successfully.",
+                         synced);
+            } else {
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         synced == 1 ? "Concluído: 1 save processado com sucesso."
+                                     : "Concluído: %d saves processados com sucesso.",
+                         synced);
+            }
             app->modal[0] = '\0';
         }
         app->busy = false;
@@ -824,18 +907,23 @@ static void *worker_thread(void *arg) {
         DeviceAuthSession sess;
         if (!gdrive_start_device_auth(&cfg_snap, &sess, err, sizeof(err))) {
             pthread_mutex_lock(&app->mu);
+            bool en = app_is_en_locked(app);
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title), "Erro ao conectar ao Google");
-            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s", err[0] ? err : "Falha na autenticação.");
+            snprintf(app->modal_title, sizeof(app->modal_title), "%s",
+                     tr(en, "Erro ao conectar ao Google", "Failed to connect to Google"));
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                     err[0] ? err : tr(en, "Falha na autenticação.", "Authentication failed."));
             app->busy = false;
             pthread_mutex_unlock(&app->mu);
             return NULL;
         }
 
         pthread_mutex_lock(&app->mu);
+        bool en_a = app_is_en_locked(app);
         app->auth_sess = sess;
         snprintf(app->modal, sizeof(app->modal), "DEVICE_AUTH");
-        snprintf(app->modal_title, sizeof(app->modal_title), "Conectar Conta Google");
+        snprintf(app->modal_title, sizeof(app->modal_title), "%s",
+                 tr(en_a, "Conectar Conta Google", "Connect Google Account"));
         pthread_mutex_unlock(&app->mu);
 
         int interval = sess.interval > 0 ? sess.interval : 5;
@@ -866,24 +954,31 @@ static void *worker_thread(void *arg) {
                 CloudManifest *cm = (CloudManifest *)calloc(1, sizeof(CloudManifest));
                 bool loaded = cm && gdrive_load_manifest(&cfg_snap, uid, uname, cm, err, sizeof(err));
                 pthread_mutex_lock(&app->mu);
+                bool en = app_is_en_locked(app);
                 merge_cfg_tokens_locked(app, &cfg_snap, agen);
                 if (loaded) {
                     app->manifest = *cm;
                     app->cloud_loaded = true;
                     snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-                    snprintf(app->modal_title, sizeof(app->modal_title), "Google Drive conectado!");
-                    snprintf(app->modal_msg, sizeof(app->modal_msg),
-                             "Conta conectada com sucesso! Pasta savemysaves-ps5 pronta para sincronizar seus saves.");
-                    snprintf(app->status_bar, sizeof(app->status_bar),
-                             "Google Drive conectado (pasta savemysaves-ps5).");
+                    snprintf(app->modal_title, sizeof(app->modal_title), "%s",
+                             tr(en, "Google Drive conectado!", "Google Drive connected!"));
+                    snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                             tr(en, "Conta conectada com sucesso! Pasta savemysaves-ps5 pronta para sincronizar seus saves.",
+                                    "Account connected successfully! Folder savemysaves-ps5 is ready to sync your saves."));
+                    snprintf(app->status_bar, sizeof(app->status_bar), "%s",
+                             tr(en, "Google Drive conectado (pasta savemysaves-ps5).",
+                                    "Google Drive connected (savemysaves-ps5 folder)."));
                 } else {
                     snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-                    snprintf(app->modal_title, sizeof(app->modal_title), "Conectado com aviso");
+                    snprintf(app->modal_title, sizeof(app->modal_title), "%s",
+                             tr(en, "Conectado com aviso", "Connected with warning"));
                     snprintf(app->modal_msg, sizeof(app->modal_msg),
-                             "Sua conta Google foi conectada, mas não foi possível ler a nuvem agora: %s",
-                             err[0] ? err : "tente verificar novamente.");
-                    snprintf(app->status_bar, sizeof(app->status_bar),
-                             "Conta conectada. Use 'Verificar dados na nuvem' para tentar novamente.");
+                             tr(en, "Sua conta Google foi conectada, mas não foi possível ler a nuvem agora: %s",
+                                    "Your Google account was connected, but the cloud could not be read right now: %s"),
+                             err[0] ? err : tr(en, "tente verificar novamente.", "try checking again."));
+                    snprintf(app->status_bar, sizeof(app->status_bar), "%s",
+                             tr(en, "Conta conectada. Use 'Verificar dados na nuvem' para tentar novamente.",
+                                    "Account connected. Use 'Check cloud data' to try again."));
                 }
                 free(cm);
                 app->busy = false;
@@ -893,10 +988,12 @@ static void *worker_thread(void *arg) {
                 return NULL;
             } else {
                 pthread_mutex_lock(&app->mu);
+                bool en = app_is_en_locked(app);
                 snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-                snprintf(app->modal_title, sizeof(app->modal_title), "Autorização interrompida");
-                snprintf(app->modal_msg, sizeof(app->modal_msg),
-                         "%s", err[0] ? err : "Código expirado ou acesso negado.");
+                snprintf(app->modal_title, sizeof(app->modal_title), "%s",
+                         tr(en, "Autorização interrompida", "Authorization stopped"));
+                snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                         err[0] ? err : tr(en, "Código expirado ou acesso negado.", "Code expired or access denied."));
                 app->busy = false;
                 pthread_mutex_unlock(&app->mu);
                 return NULL;
@@ -1058,6 +1155,8 @@ static void autosync_progress_cb(const char *stage, uint64_t done, uint64_t tota
     double speed_mbs = (elapsed_s > 0.2) ? (mb_done / elapsed_s) : 0.0;
 
     pthread_mutex_lock(&ctx->app->mu);
+    bool en = app_is_en_locked(ctx->app);
+    const char *st_disp = tr_stage(en, stage);
     snprintf(ctx->app->progress_stage, sizeof(ctx->app->progress_stage), "%s", stage ? stage : "");
     ctx->app->progress_done = done;
     ctx->app->progress_total = total;
@@ -1066,15 +1165,15 @@ static void autosync_progress_cb(const char *stage, uint64_t done, uint64_t tota
         if (speed_mbs > 0.01) {
             snprintf(ctx->app->status_bar, sizeof(ctx->app->status_bar),
                      "Auto-Sync: %s\n%s %d%% (%.1f/%.1f MB @ %.2f MB/s)",
-                     ctx->title_name, stage ? stage : "", pct, mb_done, mb_total, speed_mbs);
+                     ctx->title_name, st_disp, pct, mb_done, mb_total, speed_mbs);
         } else {
             snprintf(ctx->app->status_bar, sizeof(ctx->app->status_bar),
                      "Auto-Sync: %s\n%s %d%% (%.1f/%.1f MB)",
-                     ctx->title_name, stage ? stage : "", pct, mb_done, mb_total);
+                     ctx->title_name, st_disp, pct, mb_done, mb_total);
         }
     } else {
         snprintf(ctx->app->status_bar, sizeof(ctx->app->status_bar),
-                 "Auto-Sync: %s\n%s", ctx->title_name, stage ? stage : "");
+                 "Auto-Sync: %s\n%s", ctx->title_name, st_disp);
     }
     pthread_mutex_unlock(&ctx->app->mu);
 }
@@ -1142,7 +1241,9 @@ static void *auto_sync_thread(void *arg) {
                 if (need_save_upd) save_cfg_unlocked(app);
 
                 if (should_notify) {
-                    ps5_notify("Save My Saves %s disponível! Abra o app na aba Mídia para atualizar.",
+                    bool en_n = app_is_en(app);
+                    ps5_notify(tr(en_n, "Save My Saves %s disponível! Abra o app na aba Mídia para atualizar.",
+                                        "Save My Saves %s available! Open the app in the Media tab to update."),
                                ui.latest_version);
                 } else if (ui.available && auto_upd) {
                     pthread_mutex_lock(&app->mu);
@@ -1153,10 +1254,12 @@ static void *auto_sync_thread(void *arg) {
                         bool restarted = false;
                         if (updater_apply(&ui, &restarted, NULL, NULL, uerr, sizeof(uerr))) {
                             pthread_mutex_lock(&app->mu);
+                            bool en_n = app_is_en_locked(app);
                             app->update_info.available = false;
                             app->busy = false;
                             pthread_mutex_unlock(&app->mu);
-                            ps5_notify("Save My Saves atualizado automaticamente para %s!", ui.latest_version);
+                            ps5_notify(tr(en_n, "Save My Saves atualizado automaticamente para %s!",
+                                                "Save My Saves automatically updated to %s!"), ui.latest_version);
                         } else {
                             pthread_mutex_lock(&app->mu);
                             app->busy = false;
@@ -1185,8 +1288,10 @@ static void *auto_sync_thread(void *arg) {
             app->catchup_requested = false;
             AppConfig cfg_snap = app->cfg;
             uint32_t agen = app->auth_gen;
-            snprintf(app->status_bar, sizeof(app->status_bar),
-                     "Auto-Sync: verificando pendências para enviar ao Google Drive...");
+            snprintf(app->status_bar, sizeof(app->status_bar), "%s",
+                     tr(app_is_en_locked(app),
+                        "Auto-Sync: verificando pendências para enviar ao Google Drive...",
+                        "Auto-Sync: checking pending saves to upload to Google Drive..."));
             pthread_mutex_unlock(&app->mu);
 
             bool any_net_err = false;
@@ -1265,7 +1370,10 @@ static void *auto_sync_thread(void *arg) {
                     }
                     app->busy = true;
                     snprintf(app->status_bar, sizeof(app->status_bar),
-                             "Auto-Sync: enviando %s para o Google Drive...", it->title_name);
+                             tr(app_is_en_locked(app),
+                                "Auto-Sync: enviando %s para o Google Drive...",
+                                "Auto-Sync: uploading %s to Google Drive..."),
+                             it->title_name);
                     pthread_mutex_unlock(&app->mu);
 
                     UploadGuard guard;
@@ -1328,34 +1436,51 @@ static void *auto_sync_thread(void *arg) {
 
             bool tok_changed_end = false;
             pthread_mutex_lock(&app->mu);
+            bool en_end = app_is_en_locked(app);
             tok_changed_end = merge_cfg_tokens_locked(app, &cfg_snap, agen);
             if (!any_net_err) {
                 seeded = true;
                 boot_net_retries = 0;
                 app->last_catchup_at = (int64_t)time(NULL);
                 if (uploaded > 0) {
-                    snprintf(app->status_bar, sizeof(app->status_bar),
-                             uploaded == 1 ? "Auto-Sync: 1 save pendente enviado para o Google Drive."
-                                           : "Auto-Sync: %d saves pendentes enviados para o Google Drive.",
-                             uploaded);
+                    if (en_end) {
+                        snprintf(app->status_bar, sizeof(app->status_bar),
+                                 uploaded == 1 ? "Auto-Sync: 1 pending save uploaded to Google Drive."
+                                               : "Auto-Sync: %d pending saves uploaded to Google Drive.",
+                                 uploaded);
+                    } else {
+                        snprintf(app->status_bar, sizeof(app->status_bar),
+                                 uploaded == 1 ? "Auto-Sync: 1 save pendente enviado para o Google Drive."
+                                               : "Auto-Sync: %d saves pendentes enviados para o Google Drive.",
+                                 uploaded);
+                    }
                 } else if (pending_deferred > 0) {
-                    snprintf(app->status_bar, sizeof(app->status_bar),
-                             "Auto-Sync: %d %s aguardando liberação para envio.",
-                             pending_deferred, pending_deferred == 1 ? "save" : "saves");
+                    if (en_end) {
+                        snprintf(app->status_bar, sizeof(app->status_bar),
+                                 "Auto-Sync: %d %s waiting to be unlocked for upload.",
+                                 pending_deferred, pending_deferred == 1 ? "save" : "saves");
+                    } else {
+                        snprintf(app->status_bar, sizeof(app->status_bar),
+                                 "Auto-Sync: %d %s aguardando liberação para envio.",
+                                 pending_deferred, pending_deferred == 1 ? "save" : "saves");
+                    }
                 } else {
-                    snprintf(app->status_bar, sizeof(app->status_bar),
-                             "Nuvem verificada: tudo sincronizado.");
+                    snprintf(app->status_bar, sizeof(app->status_bar), "%s",
+                             tr(en_end, "Nuvem verificada: tudo sincronizado.",
+                                        "Cloud checked: everything is in sync."));
                 }
             } else {
                 /* PS5 Wi-Fi may still be connecting after boot: retry quickly up to ~3 min */
                 if (!seeded && boot_net_retries < 18) {
                     boot_net_retries++;
                     app->catchup_requested = true;
-                    snprintf(app->status_bar, sizeof(app->status_bar),
-                             "Auto-Sync: aguardando conexão com o Google Drive...");
+                    snprintf(app->status_bar, sizeof(app->status_bar), "%s",
+                             tr(en_end, "Auto-Sync: aguardando conexão com o Google Drive...",
+                                        "Auto-Sync: waiting for Google Drive connection..."));
                 } else {
-                    snprintf(app->status_bar, sizeof(app->status_bar),
-                             "Auto-Sync: falha ao conectar ao Google Drive.");
+                    snprintf(app->status_bar, sizeof(app->status_bar), "%s",
+                             tr(en_end, "Auto-Sync: falha ao conectar ao Google Drive.",
+                                        "Auto-Sync: failed to connect to Google Drive."));
                 }
             }
             app->auto_sync_running = false;
@@ -1524,7 +1649,11 @@ static void *auto_sync_thread(void *arg) {
 
                     if (other_console_newer) {
                         watch[w].pending = false;
-                        ps5_notify("Save My Saves: conflito em %s — abra o app para escolher qual versão manter.", it.title_name);
+                        bool en_c = app_is_en(app);
+                        ps5_notify(tr(en_c,
+                                      "Save My Saves: conflito em %s — abra o app para escolher qual versão manter.",
+                                      "Save My Saves: conflict in %s — open the app to choose which version to keep."),
+                                   it.title_name);
                         pthread_mutex_lock(&app->mu);
                         bool tc = merge_cfg_tokens_locked(app, &cfg_snap, agen);
                         if (app->auth_gen == agen && app->user_count > 0 &&
@@ -1533,7 +1662,9 @@ static void *auto_sync_thread(void *arg) {
                             app->cloud_loaded = true;
                         }
                         snprintf(app->status_bar, sizeof(app->status_bar),
-                                 "Auto-Sync: conflito em %s (nuvem de outro console/mais nova); escolha manualmente.",
+                                 tr(app_is_en_locked(app),
+                                    "Auto-Sync: conflito em %s (nuvem de outro console/mais nova); escolha manualmente.",
+                                    "Auto-Sync: conflict in %s (newer/other console in cloud); choose manually."),
                                  it.title_name);
                         pthread_mutex_unlock(&app->mu);
                         if (tc) save_cfg_unlocked(app);
@@ -1569,7 +1700,10 @@ static void *auto_sync_thread(void *arg) {
                                 app->cloud_loaded = true;
                             }
                             snprintf(app->status_bar, sizeof(app->status_bar),
-                                     "Auto-Sync: %s enviado para o Google Drive.", it.title_name);
+                                     tr(app_is_en_locked(app),
+                                        "Auto-Sync: %s enviado para o Google Drive.",
+                                        "Auto-Sync: %s uploaded to Google Drive."),
+                                     it.title_name);
                             pthread_mutex_unlock(&app->mu);
                             save_cfg_unlocked(app);
                             refresh_local_unlocked(app);
@@ -1580,20 +1714,28 @@ static void *auto_sync_thread(void *arg) {
                             pthread_mutex_lock(&app->mu);
                             bool tc = merge_cfg_tokens_locked(app, &cfg_snap, agen);
                             snprintf(app->status_bar, sizeof(app->status_bar),
-                                     "Auto-Sync: %s em uso; envio adiado por segurança.", it.title_name);
+                                     tr(app_is_en_locked(app),
+                                        "Auto-Sync: %s em uso; envio adiado por segurança.",
+                                        "Auto-Sync: %s in use; upload deferred for safety."),
+                                     it.title_name);
                             pthread_mutex_unlock(&app->mu);
                             if (tc) save_cfg_unlocked(app);
                         } else {
                             watch[w].retry_count++;
                             watch[w].next_retry_at = (int64_t)time(NULL) + backoff_seconds(watch[w].retry_count);
+                            bool en_e = app_is_en(app);
                             if (!watch[w].error_notified) {
                                 watch[w].error_notified = true;
-                                ps5_notify("Save My Saves: erro ao sincronizar %s", it.title_name);
+                                ps5_notify(tr(en_e, "Save My Saves: erro ao sincronizar %s",
+                                                    "Save My Saves: failed to sync %s"), it.title_name);
                             }
                             pthread_mutex_lock(&app->mu);
                             bool tc = merge_cfg_tokens_locked(app, &cfg_snap, agen);
                             snprintf(app->status_bar, sizeof(app->status_bar),
-                                     "Auto-Sync: erro ao enviar %s (nova tentativa agendada).", it.title_name);
+                                     tr(app_is_en_locked(app),
+                                        "Auto-Sync: erro ao enviar %s (nova tentativa agendada).",
+                                        "Auto-Sync: failed to upload %s (retry scheduled)."),
+                                     it.title_name);
                             pthread_mutex_unlock(&app->mu);
                             if (tc) save_cfg_unlocked(app);
                         }
@@ -1601,9 +1743,11 @@ static void *auto_sync_thread(void *arg) {
                 } else {
                     watch[w].retry_count++;
                     watch[w].next_retry_at = (int64_t)time(NULL) + backoff_seconds(watch[w].retry_count);
+                    bool en_e = app_is_en(app);
                     if (!watch[w].error_notified) {
                         watch[w].error_notified = true;
-                        ps5_notify("Save My Saves: erro ao conectar ao Google Drive");
+                        ps5_notify("%s", tr(en_e, "Save My Saves: erro ao conectar ao Google Drive",
+                                                  "Save My Saves: failed to connect to Google Drive"));
                     }
                     pthread_mutex_lock(&app->mu);
                     bool tc = merge_cfg_tokens_locked(app, &cfg_snap, agen);
@@ -1670,19 +1814,22 @@ static void start_job(App *app, JobKind job, const TargetKey *tkey, const char *
 
 static void trigger_device_auth_or_warn(App *app) {
     pthread_mutex_lock(&app->mu);
+    bool en = app_is_en_locked(app);
     bool has_oauth = config_has_oauth_client(&app->cfg);
     if (!has_oauth) {
         if (!app->busy) {
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
-            snprintf(app->modal_title, sizeof(app->modal_title), "App sem credencial Google embutida");
-            snprintf(app->modal_msg, sizeof(app->modal_msg),
-                     "Configure o arquivo oauth.env com o Client ID do app e recompile (veja o README.md).");
+            snprintf(app->modal_title, sizeof(app->modal_title), "%s",
+                     tr(en, "App sem credencial Google embutida", "Missing embedded Google OAuth credentials"));
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s",
+                     tr(en, "Configure o arquivo oauth.env com o Client ID do app e recompile (veja o README.md).",
+                            "Configure oauth.env with your app Client ID and rebuild (see README.md)."));
         }
         pthread_mutex_unlock(&app->mu);
         return;
     }
     pthread_mutex_unlock(&app->mu);
-    start_job(app, JOB_DEVICE_AUTH, NULL, "Conectando ao Google...");
+    start_job(app, JOB_DEVICE_AUTH, NULL, tr(en, "Conectando ao Google...", "Connecting to Google..."));
 }
 
 static char *build_state_json(App *app) {
@@ -2071,7 +2218,8 @@ static void handle_client(int fd) {
         pthread_mutex_unlock(&g_app.mu);
         if (do_local_refresh) refresh_local_unlocked(&g_app);
         if (start_refresh) {
-            start_job(&g_app, JOB_REFRESH_CLOUD, NULL, "Verificando dados na nuvem");
+            bool en = app_is_en(&g_app);
+            start_job(&g_app, JOB_REFRESH_CLOUD, NULL, tr(en, "Verificando dados na nuvem", "Checking cloud data"));
         }
         send_http(fd, 200, "application/json; charset=utf-8", "{\"ok\":true}", 11);
         free(req);
@@ -2081,9 +2229,10 @@ static void handle_client(int fd) {
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/refresh") == 0) {
         pthread_mutex_lock(&g_app.mu);
         bool linked = config_is_linked(&g_app.cfg);
+        bool en = app_is_en_locked(&g_app);
         pthread_mutex_unlock(&g_app.mu);
         if (linked) {
-            start_job(&g_app, JOB_REFRESH_CLOUD, NULL, "Verificando dados na nuvem");
+            start_job(&g_app, JOB_REFRESH_CLOUD, NULL, tr(en, "Verificando dados na nuvem", "Checking cloud data"));
         } else {
             trigger_device_auth_or_warn(&g_app);
         }
@@ -2119,8 +2268,10 @@ static void handle_client(int fd) {
             g_app.cfg.root_folder_id[0] = '\0';
             memset(&g_app.manifest, 0, sizeof(g_app.manifest));
             g_app.cloud_loaded = false;
-            snprintf(g_app.status_bar, sizeof(g_app.status_bar),
-                     "Conta Google desconectada. Selecione 'Conectar Google Drive' para entrar com outra conta.");
+            snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
+                     tr(app_is_en_locked(&g_app),
+                        "Conta Google desconectada. Selecione 'Conectar Google Drive' para entrar com outra conta.",
+                        "Google account disconnected. Select 'Connect Google Drive' to sign in again."));
             did_logout = true;
         }
         pthread_mutex_unlock(&g_app.mu);
@@ -2168,17 +2319,19 @@ static void handle_client(int fd) {
                 g_app.active_user = next;
                 g_app.cloud_loaded = false;
                 snprintf(g_app.status_bar, sizeof(g_app.status_bar),
-                         "Perfil alterado para %s.", g_app.users[g_app.active_user].username);
+                         tr(app_is_en_locked(&g_app), "Perfil alterado para %s.", "Profile switched to %s."),
+                         g_app.users[g_app.active_user].username);
                 changed = true;
             }
         }
         linked = config_is_linked(&g_app.cfg);
+        bool en_u = app_is_en_locked(&g_app);
         pthread_mutex_unlock(&g_app.mu);
         if (changed) {
             refresh_local_unlocked(&g_app);
             trigger_meta_enrich(&g_app);
         }
-        if (changed && linked) start_job(&g_app, JOB_REFRESH_CLOUD, NULL, "Verificando dados na nuvem");
+        if (changed && linked) start_job(&g_app, JOB_REFRESH_CLOUD, NULL, tr(en_u, "Verificando dados na nuvem", "Checking cloud data"));
         send_http(fd, 200, "application/json; charset=utf-8", "{\"ok\":true}", 11);
         free(req);
         return;
@@ -2198,8 +2351,10 @@ static void handle_client(int fd) {
                 if (cJSON_IsString(csec) && csec->valuestring && csec->valuestring[0]) {
                     snprintf(g_app.cfg.client_secret, sizeof(g_app.cfg.client_secret), "%s", csec->valuestring);
                 }
-                snprintf(g_app.status_bar, sizeof(g_app.status_bar),
-                         "Credenciais OAuth salvas. Selecione 'Conectar Google Drive' para continuar.");
+                snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
+                         tr(app_is_en_locked(&g_app),
+                            "Credenciais OAuth salvas. Selecione 'Conectar Google Drive' para continuar.",
+                            "OAuth credentials saved. Select 'Connect Google Drive' to continue."));
                 saved = true;
             }
             pthread_mutex_unlock(&g_app.mu);
@@ -2244,10 +2399,11 @@ static void handle_client(int fd) {
                 pthread_mutex_lock(&g_app.mu);
                 if (!g_app.busy) {
                     g_app.cfg.auto_update_enabled = cJSON_IsTrue(en);
-                    snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                    bool is_en = app_is_en_locked(&g_app);
+                    snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
                              g_app.cfg.auto_update_enabled
-                                 ? "Auto-Update em segundo plano ATIVADO."
-                                 : "Auto-Update em segundo plano DESATIVADO.");
+                                 ? tr(is_en, "Auto-Update em segundo plano ATIVADO.", "Background Auto-Update ENABLED.")
+                                 : tr(is_en, "Auto-Update em segundo plano DESATIVADO.", "Background Auto-Update DISABLED."));
                     saved = true;
                 }
                 pthread_mutex_unlock(&g_app.mu);
@@ -2261,14 +2417,16 @@ static void handle_client(int fd) {
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/update/check") == 0) {
-        start_job(&g_app, JOB_CHECK_UPDATE, NULL, "Verificando Atualizações");
+        bool is_en = app_is_en(&g_app);
+        start_job(&g_app, JOB_CHECK_UPDATE, NULL, tr(is_en, "Verificando Atualizações", "Checking for Updates"));
         send_http(fd, 200, "application/json; charset=utf-8", "{\"ok\":true}", 11);
         free(req);
         return;
     }
 
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/update/apply") == 0) {
-        start_job(&g_app, JOB_APPLY_UPDATE, NULL, "Atualizando Save My Saves");
+        bool is_en = app_is_en(&g_app);
+        start_job(&g_app, JOB_APPLY_UPDATE, NULL, tr(is_en, "Atualizando Save My Saves", "Updating Save My Saves"));
         send_http(fd, 200, "application/json; charset=utf-8", "{\"ok\":true}", 11);
         free(req);
         return;
@@ -2283,10 +2441,11 @@ static void handle_client(int fd) {
                 pthread_mutex_lock(&g_app.mu);
                 if (!g_app.busy) {
                     g_app.cfg.auto_sync_enabled = cJSON_IsTrue(en);
-                    snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                    bool is_en = app_is_en_locked(&g_app);
+                    snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
                              g_app.cfg.auto_sync_enabled
-                                 ? "Auto-Sync em segundo plano ATIVADO."
-                                 : "Auto-Sync em segundo plano DESATIVADO.");
+                                 ? tr(is_en, "Auto-Sync em segundo plano ATIVADO.", "Background Auto-Sync ENABLED.")
+                                 : tr(is_en, "Auto-Sync em segundo plano DESATIVADO.", "Background Auto-Sync DISABLED."));
                     saved = true;
                 }
                 pthread_mutex_unlock(&g_app.mu);
@@ -2302,11 +2461,12 @@ static void handle_client(int fd) {
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/sync_all") == 0) {
         pthread_mutex_lock(&g_app.mu);
         bool linked = config_is_linked(&g_app.cfg);
+        bool is_en = app_is_en_locked(&g_app);
         pthread_mutex_unlock(&g_app.mu);
         if (!linked) {
             trigger_device_auth_or_warn(&g_app);
         } else {
-            start_job(&g_app, JOB_SYNC_ALL, NULL, "Sincronizando Todos os Saves");
+            start_job(&g_app, JOB_SYNC_ALL, NULL, tr(is_en, "Sincronizando Todos os Saves", "Syncing All Saves"));
         }
         send_http(fd, 200, "application/json; charset=utf-8", "{\"ok\":true}", 11);
         free(req);
@@ -2316,11 +2476,12 @@ static void handle_client(int fd) {
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/download_all") == 0) {
         pthread_mutex_lock(&g_app.mu);
         bool linked = config_is_linked(&g_app.cfg);
+        bool is_en = app_is_en_locked(&g_app);
         pthread_mutex_unlock(&g_app.mu);
         if (!linked) {
             trigger_device_auth_or_warn(&g_app);
         } else {
-            start_job(&g_app, JOB_DOWNLOAD_ALL, NULL, "Baixando Todos os Saves da Nuvem");
+            start_job(&g_app, JOB_DOWNLOAD_ALL, NULL, tr(is_en, "Baixando Todos os Saves da Nuvem", "Downloading All Cloud Saves"));
         }
         send_http(fd, 200, "application/json; charset=utf-8", "{\"ok\":true}", 11);
         free(req);
@@ -2330,11 +2491,12 @@ static void handle_client(int fd) {
     if (strcmp(method, "POST") == 0 && strcmp(path, "/api/upload_all") == 0) {
         pthread_mutex_lock(&g_app.mu);
         bool linked = config_is_linked(&g_app.cfg);
+        bool is_en = app_is_en_locked(&g_app);
         pthread_mutex_unlock(&g_app.mu);
         if (!linked) {
             trigger_device_auth_or_warn(&g_app);
         } else {
-            start_job(&g_app, JOB_UPLOAD_ALL, NULL, "Enviando Todos os Saves para o Drive");
+            start_job(&g_app, JOB_UPLOAD_ALL, NULL, tr(is_en, "Enviando Todos os Saves para o Drive", "Uploading All Saves to Drive"));
         }
         send_http(fd, 200, "application/json; charset=utf-8", "{\"ok\":true}", 11);
         free(req);
@@ -2384,8 +2546,11 @@ static void handle_client(int fd) {
                         }
                     }
                     if (g_app.sel_count > 0) {
+                        bool is_en = app_is_en_locked(&g_app);
                         started = start_job_locked(&g_app, JOB_SYNC_SELECTED, NULL,
-                                                   is_dl ? "Baixando Saves Selecionados" : "Enviando Saves Selecionados");
+                                                   is_dl
+                                                       ? tr(is_en, "Baixando Saves Selecionados", "Downloading Selected Saves")
+                                                       : tr(is_en, "Enviando Saves Selecionados", "Uploading Selected Saves"));
                     }
                 }
                 pthread_mutex_unlock(&g_app.mu);
@@ -2439,28 +2604,33 @@ static void handle_client(int fd) {
         if (!linked) {
             trigger_device_auth_or_warn(&g_app);
         } else if (valid) {
+            bool is_en = app_is_en(&g_app);
             if (strcmp(mode, "upload") == 0) {
-                start_job(&g_app, JOB_UPLOAD_ONE, &tk, "Enviando Save para o Drive");
+                start_job(&g_app, JOB_UPLOAD_ONE, &tk, tr(is_en, "Enviando Save para o Drive", "Uploading Save to Drive"));
             } else if (strcmp(mode, "download") == 0) {
-                start_job(&g_app, JOB_DOWNLOAD_ONE, &tk, "Baixando Save do Drive");
+                start_job(&g_app, JOB_DOWNLOAD_ONE, &tk, tr(is_en, "Baixando Save do Drive", "Downloading Save from Drive"));
             } else {
                 if (st == SYNC_LOCAL_ONLY || st == SYNC_LOCAL_NEWER) {
-                    start_job(&g_app, JOB_UPLOAD_ONE, &tk, "Sincronizando (Envio)");
+                    start_job(&g_app, JOB_UPLOAD_ONE, &tk, tr(is_en, "Sincronizando (Envio)", "Syncing (Upload)"));
                 } else if (st == SYNC_CLOUD_ONLY || st == SYNC_CLOUD_NEWER) {
-                    start_job(&g_app, JOB_DOWNLOAD_ONE, &tk, "Sincronizando (Download)");
+                    start_job(&g_app, JOB_DOWNLOAD_ONE, &tk, tr(is_en, "Sincronizando (Download)", "Syncing (Download)"));
                 } else if (st == SYNC_CONFLICT) {
                     pthread_mutex_lock(&g_app.mu);
                     if (!g_app.busy) {
+                        bool en_c = app_is_en_locked(&g_app);
                         snprintf(g_app.modal, sizeof(g_app.modal), "MESSAGE");
-                        snprintf(g_app.modal_title, sizeof(g_app.modal_title), "Conflito detectado");
-                        snprintf(g_app.modal_msg, sizeof(g_app.modal_msg),
-                                 "As versões local e da nuvem divergem. Abra o jogo na lista e escolha manualmente 'Enviar Save Local' ou 'Baixar Save da Nuvem'.");
+                        snprintf(g_app.modal_title, sizeof(g_app.modal_title), "%s",
+                                 tr(en_c, "Conflito detectado", "Conflict detected"));
+                        snprintf(g_app.modal_msg, sizeof(g_app.modal_msg), "%s",
+                                 tr(en_c, "As versões local e da nuvem divergem. Abra o jogo na lista e escolha manualmente 'Enviar Save Local' ou 'Baixar Save da Nuvem'.",
+                                          "Local and cloud versions differ. Open the game from the list and manually choose 'Upload Local Save' or 'Download Cloud Save'."));
                     }
                     pthread_mutex_unlock(&g_app.mu);
                 } else {
                     pthread_mutex_lock(&g_app.mu);
                     if (!g_app.busy) {
-                        snprintf(g_app.status_bar, sizeof(g_app.status_bar), "Este save já está sincronizado!");
+                        snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
+                                 tr(app_is_en_locked(&g_app), "Este save já está sincronizado!", "This save is already synced!"));
                     }
                     pthread_mutex_unlock(&g_app.mu);
                 }
@@ -2505,18 +2675,22 @@ int main(void) {
     refresh_local_locked(&g_app);
     trigger_meta_enrich(&g_app);
 
+    bool boot_en = app_is_en_locked(&g_app);
     if (config_is_linked(&g_app.cfg)) {
         if (g_app.cfg.auto_sync_enabled) {
             g_app.catchup_requested = true;
-            snprintf(g_app.status_bar, sizeof(g_app.status_bar),
-                     "Auto-Sync: verificando pendências no Google Drive...");
+            snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
+                     tr(boot_en, "Auto-Sync: verificando pendências no Google Drive...",
+                                 "Auto-Sync: checking pending saves on Google Drive..."));
         } else {
-            snprintf(g_app.status_bar, sizeof(g_app.status_bar),
-                     "Pronto. Verificando dados no Google Drive...");
+            snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
+                     tr(boot_en, "Pronto. Verificando dados no Google Drive...",
+                                 "Ready. Checking Google Drive data..."));
         }
     } else {
-        snprintf(g_app.status_bar, sizeof(g_app.status_bar),
-                 "Selecione 'Conectar Google Drive' no topo para conectar sua conta.");
+        snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
+                 tr(boot_en, "Selecione 'Conectar Google Drive' no topo para conectar sua conta.",
+                             "Select 'Connect Google Drive' at the top to sign in."));
     }
 
     pthread_t ast;
@@ -2529,7 +2703,7 @@ int main(void) {
     pthread_attr_destroy(&aattr);
 
     if (config_is_linked(&g_app.cfg) && !g_app.cfg.auto_sync_enabled) {
-        start_job(&g_app, JOB_REFRESH_CLOUD, NULL, "Verificando dados na nuvem");
+        start_job(&g_app, JOB_REFRESH_CLOUD, NULL, tr(boot_en, "Verificando dados na nuvem", "Checking cloud data"));
     }
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -2559,7 +2733,8 @@ int main(void) {
 
     printf("[SMS] SaveMySave listening on port %d (%d users, %d saves, loopback_only=%d)\n",
            SMS_HTTP_PORT, g_app.user_count, g_app.item_count, g_app.cfg.bind_loopback_only ? 1 : 0);
-    ps5_notify("Save My Saves pronto! Abra o app Save My Saves na aba Mídia.");
+    ps5_notify("%s", tr(boot_en, "Save My Saves pronto! Abra o app Save My Saves na aba Mídia.",
+                                 "Save My Saves ready! Open Save My Saves in the Media tab."));
 
     for (;;) {
         int cfd = accept(srv, NULL, NULL);
