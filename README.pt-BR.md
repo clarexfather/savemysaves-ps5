@@ -19,7 +19,8 @@ Aplicativo nativo para **PS5 desbloqueado** que substitui o *Cloud Saves* da PS 
   - **Pós-fechamento do jogo:** aguarda o jogo encerrar e estabilizar (`auto_sync_delay_sec`, padrão `20s`) antes de enviar.
   - **Sync periódico em sessões longas:** a cada `15 minutos` (`auto_sync_interval_sec`, padrão `900s`), se o save mudou, **não estiver montado** (`getfsstat()`), tiver `mtime` estável e estiver dentro de `auto_sync_ingame_max_mb` (padrão `512 MB`), sobe em segundo plano com segurança.
   - **Empacotamento seguro em passada única:** calcula o `SHA-256` enquanto cria o ZIP, verifica mounts ativos antes/durante/depois e revalida `size`, `mtime`, `inode` e quantidade de arquivos — abortando se algo mudar no meio da leitura.
-- **Upload Resumível para saves grandes:** saves acima de `4 MB` usam **`uploadType=resumable`** da API do Google Drive em fatias de `8 MB` (`Content-Range`) com retomada automática em quedas de rede, mantendo **1 único `.zip` atômico e íntegro** por jogo no Drive.
+- **Upload Resumível e Transferências Otimizadas:** saves acima de `4 MB` usam **`uploadType=resumable`** da API do Google Drive em fatias de `32 MB` (`Content-Range`) com retomada automática em quedas de rede, buffers TCP ajustados (`SO_SNDBUF`/`SO_RCVBUF` até `2 MB`, `TCP_NODELAY`, timeout de envio de `30s`), buffer de I/O de `128 KB` e progresso ao vivo (`%`, MB e `MB/s`) na barra de status — mantendo **1 único `.zip` atômico e íntegro** por jogo no Drive.
+- **Empacotamento ZIP Rápido (modo Store):** saves criptografados de PS5/PS4 são empacotados com `MZ_NO_COMPRESSION` usando leitura/escrita sequencial bufferizada (`256 KB` / `512 KB`), mantendo a validação completa de integridade por SHA-256.
 - **Restauração atômica e backup local obrigatório:** toda restauração valida `Content-Length`, cria backup local automático (mantendo os 3 mais recentes por jogo), extrai em diretório de *staging* no mesmo filesystem, valida o `SHA-256` integral contra o `manifest.json`, preserva o `mtime` original e faz `rename()` atômico com rollback em caso de erro.
 
 ---
@@ -45,7 +46,7 @@ O `Save-My-Saves.elf` é **auto-instalável** — na primeira execução, ele cr
 
 ## Arquitetura
 
-- **Daemon nativo (`Save-My-Saves.elf`):** compilado com `ps5-payload-sdk` + `mbedTLS` estático; hospeda a WebUI na porta `8089`, instala automaticamente o atalho na aba Mídia (`SMSV00001`) e executa a thread de Auto-Sync.
+- **Daemon nativo (`Save-My-Saves.elf`):** compilado com `ps5-payload-sdk` (`-march=znver2`) + `mbedTLS` estático (`-O3 -march=znver2`, `AES-NI`); hospeda a WebUI na porta `8089`, instala automaticamente o atalho na aba Mídia (`SMSV00001`) e executa a thread de Auto-Sync.
 - **Atalho na aba Mídia (`SMSV00001`):** registrado automaticamente na primeira execução via `sceAppInstUtilAppInstallAll`, abrindo `http://127.0.0.1:8089/` no `SceNKWebProcess`.
 
 ### Estrutura no Google Drive
@@ -103,3 +104,17 @@ python deploy.py <IP_DO_PS5>
 | `auto_sync_ingame_max_mb` | `512` | Tamanho máximo (MB) para sync periódico em jogo (`0` = ilimitado). |
 | `auto_backup_before_restore` | `true` | Cria backup local `.zip` antes de sobrescrever o save ao restaurar. |
 | `bind_loopback_only` | `false` | Defina `true` para restringir a WebUI apenas a `127.0.0.1` (bloqueia acesso pela LAN). |
+
+---
+
+## Apoie o Projeto
+
+O Save My Saves é gratuito e open-source. Se ele ajudou a proteger seus saves e você quiser apoiar o desenvolvimento contínuo:
+
+- **Ko-fi (Cartão / PayPal):**
+
+  [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/clarexfather)
+
+  <img src="assets/kofi-qr.png" alt="QR Code Ko-fi" width="180" />
+
+- **Pix (Brasil):** chave e-mail `clarexfather@gmail.com`

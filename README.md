@@ -19,7 +19,8 @@ A native homebrew app for **jailbroken PS5** that replaces PS Plus Cloud Saves, 
   - **Post-Game-Close Sync:** Waits for the game to exit and stabilize (`auto_sync_delay_sec`, default `20s`) before uploading.
   - **Long-Session Periodic Sync:** Every `15 minutes` (`auto_sync_interval_sec`, default `900s`), if a save changed, is **not mounted** (`getfsstat()`), has a stable `mtime`, and is within `auto_sync_ingame_max_mb` (default `512 MB`), uploads safely in the background.
   - **Single-Pass Safe Packing:** Computes `SHA-256` while packing the ZIP, checks active mounts before/during/after, and verifies file `size`, `mtime`, `inode`, and file count — aborting if anything changes mid-read.
-- **Resumable Uploads for Large Saves:** Saves larger than `4 MB` use Google Drive's **`uploadType=resumable`** in `8 MB` slices (`Content-Range`) with automatic retry/resume on network drops, keeping **1 single atomic `.zip` file** per game on Drive.
+- **Resumable Uploads & High-Throughput Transfers:** Saves larger than `4 MB` use Google Drive's **`uploadType=resumable`** in `32 MB` slices (`Content-Range`) with automatic retry/resume on network drops, tuned TCP socket buffers (`SO_SNDBUF`/`SO_RCVBUF` up to `2 MB`, `TCP_NODELAY`, `30s` send timeout), `128 KB` I/O buffers, and live Auto-Sync progress (`%`, MB, and `MB/s`) in the status bar — keeping **1 single atomic `.zip` file** per game on Drive.
+- **Fast Store-Only ZIP Packing:** Encrypted PS5/PS4 saves are packed with `MZ_NO_COMPRESSION` (Store mode) using buffered sequential read/write (`256 KB` / `512 KB`) while keeping full byte-by-byte SHA-256 integrity checks.
 - **Atomic Restore & Local Safety Backups:** Every restore verifies `Content-Length`, creates a mandatory local backup (keeping the last 3 per game), extracts to a staging directory on the same filesystem, verifies the full `SHA-256` against `manifest.json`, preserves original `mtime`, and performs an atomic `rename()` with rollback on failure.
 
 ---
@@ -45,7 +46,7 @@ A native homebrew app for **jailbroken PS5** that replaces PS Plus Cloud Saves, 
 
 ## Architecture
 
-- **Native Daemon (`Save-My-Saves.elf`):** Built with `ps5-payload-sdk` + static `mbedTLS`, serving the embedded WebUI on port `8089`, auto-installing the Media tile (`SMSV00001`), and running the background Auto-Sync watcher.
+- **Native Daemon (`Save-My-Saves.elf`):** Built with `ps5-payload-sdk` (`-march=znver2`) + static `mbedTLS` (`-O3 -march=znver2`, `AES-NI`), serving the embedded WebUI on port `8089`, auto-installing the Media tile (`SMSV00001`), and running the background Auto-Sync watcher.
 - **Media Tab Tile (`SMSV00001`):** Automatically registered on first launch via `sceAppInstUtilAppInstallAll`, launching `http://127.0.0.1:8089/` inside `SceNKWebProcess`.
 
 ### Google Drive Structure
@@ -103,3 +104,17 @@ python deploy.py <PS5_IP>
 | `auto_sync_ingame_max_mb` | `512` | Max save size (MB) eligible for in-game periodic sync (`0` = unlimited). |
 | `auto_backup_before_restore` | `true` | Creates a local backup `.zip` before overwriting a save on restore. |
 | `bind_loopback_only` | `false` | Set to `true` to restrict the WebUI to `127.0.0.1` only (disables LAN access). |
+
+---
+
+## Support the Project
+
+Save My Saves is free and open-source. If it helped protect your saves and you'd like to support ongoing development:
+
+- **Ko-fi (Card / PayPal):**
+
+  [![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/clarexfather)
+
+  <img src="assets/kofi-qr.png" alt="Ko-fi QR Code" width="180" />
+
+- **Pix (Brazil):** `clarexfather@gmail.com`
