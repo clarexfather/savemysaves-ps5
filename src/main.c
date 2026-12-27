@@ -664,16 +664,17 @@ static void *worker_thread(void *arg) {
         app->last_update_check_at = (int64_t)time(NULL);
         if (ok) {
             app->update_info = ui;
-            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
             if (ui.available) {
+                snprintf(app->modal, sizeof(app->modal), "UPDATE_PROMPT");
                 snprintf(app->modal_title, sizeof(app->modal_title),
                          en ? "Update available (%s)" : "Atualização disponível (%s)",
                          ui.latest_version);
                 snprintf(app->modal_msg, sizeof(app->modal_msg),
-                         en ? "A new version (%s) is available (current: v%s). Click the 'Update' button at the top to install."
-                            : "Uma nova versão (%s) está disponível (atual: v%s). Clique no botão 'Atualizar' no topo para instalar.",
+                         en ? "A new version (%s) is available (current: v%s).\n\nWould you like to update now? If you prefer to update later, the update button will remain available in the bottom-right corner."
+                            : "Uma nova versão (%s) está disponível (atual: v%s).\n\nDeseja atualizar agora? Se preferir atualizar depois, o botão de atualização ficará disponível no canto inferior direito da tela.",
                          ui.latest_version, SMS_VERSION);
             } else {
+                snprintf(app->modal, sizeof(app->modal), "MESSAGE");
                 snprintf(app->modal_title, sizeof(app->modal_title),
                          en ? "Save My Saves is up to date" : "Save My Saves atualizado");
                 snprintf(app->modal_msg, sizeof(app->modal_msg),
