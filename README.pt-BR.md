@@ -6,6 +6,16 @@ Aplicativo nativo para **PS5 desbloqueado** que substitui o *Cloud Saves* da PS 
 
 ---
 
+## Capturas de Tela
+
+![Tela Principal de Saves](assets/screenshots/main-ui.png)
+
+| Ações por Jogo (Enviar / Restaurar) | Menu Google Drive & Auto-Sync |
+| :---: | :---: |
+| ![Detalhes do Jogo](assets/screenshots/game-detail.png) | ![Menu Google Drive](assets/screenshots/drive-menu.png) |
+
+---
+
 ## Recursos
 
 - **100% autônomo no PS5:** empacotamento ZIP, verificação de integridade `SHA-256`, Google OAuth Device Flow e transferências HTTPS (TLS 1.2/1.3 via `mbedTLS` com bundle CA embutido) rodam nativamente no console.

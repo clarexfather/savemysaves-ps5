@@ -6,6 +6,16 @@ A native homebrew app for **jailbroken PS5** that replaces PS Plus Cloud Saves, 
 
 ---
 
+## Screenshots
+
+![Main Save List](assets/screenshots/main-ui.png)
+
+| Per-Game Sync & Restore | Google Drive & Auto-Sync Menu |
+| :---: | :---: |
+| ![Game Sync Actions](assets/screenshots/game-detail.png) | ![Google Drive Account Menu](assets/screenshots/drive-menu.png) |
+
+---
+
 ## Features
 
 - **100% Autonomous on PS5:** ZIP packaging, SHA-256 integrity verification, Google OAuth Device Flow, and HTTPS transfers (TLS 1.2/1.3 via `mbedTLS` with an embedded CA root bundle) run natively on the console.
