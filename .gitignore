@@ -1,0 +1,7 @@
+*.o
+*.elf
+*.bin
+build/
+config.json
+oauth.env
+.DS_Store

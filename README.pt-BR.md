@@ -1,0 +1,91 @@
+# Save My Saves (PS5)
+
+[English](README.md) | **Português (Brasil)**
+
+Aplicativo nativo para **PS5 desbloqueado** que substitui o *Cloud Saves* da PS Plus, oferecendo **sincronização bidirecional (ida e volta)** de saves de jogos de **PS5 (`PPSA#####`)** e **PS4 (`CUSA#####`)** diretamente com o **Google Drive** — sem depender de PC nem da PSN.
+
+---
+
+## Recursos
+
+- **100% autônomo no PS5:** empacotamento ZIP, verificação de integridade `SHA-256`, Google OAuth Device Flow e transferências HTTPS (TLS 1.2/1.3 via `mbedTLS` com bundle CA embutido) rodam nativamente no console.
+- **Compatível com DNS de bloqueio da Sony:** comunica-se apenas com `oauth2.googleapis.com`, `www.googleapis.com` e `prosperopatches.com` / `orbispatches.com` (para nomes e capas dos jogos).
+- **Interface nativa na TV (10-foot):** atalho instalado na aba **Mídia** (`SMSV00001`), controlado 100% pelo **DualSense** (`D-Pad` / `Analógico`, `✕`, `○`, `L1`/`R1`), e também acessível por qualquer navegador na rede local (`http://<IP_DO_PS5>:8089/`).
+- **Interface bilíngue (`pt-BR` e `en-US`):** alterne o idioma diretamente pelo menu do Google Drive sem reiniciar o daemon.
+- **Auto-Sync seguro com detecção de uso (Local → Nuvem):**
+  - **Proteção unidirecional:** o Auto-Sync **nunca** sobrescreve saves locais automaticamente. Restaurações da nuvem (`Somente Nuvem`, `Nuvem mais nova`, `Conflito`) sempre exigem ação explícita do usuário.
+  - **Catch-Up no Boot (Payload Manager):** ao iniciar o daemon, verifica todos os perfis contra o Google Drive e envia pendências (resolve desligamento direto, queda de energia e *kernel panic*).
+  - **Catch-Up ao abrir o app:** abrir o app dispara automaticamente a verificação de pendências locais.
+  - **Pós-fechamento do jogo:** aguarda o jogo encerrar e estabilizar (`auto_sync_delay_sec`, padrão `20s`) antes de enviar.
+  - **Sync periódico em sessões longas:** a cada `15 minutos` (`auto_sync_interval_sec`, padrão `900s`), se o save mudou, **não estiver montado** (`getfsstat()`), tiver `mtime` estável e estiver dentro de `auto_sync_ingame_max_mb` (padrão `512 MB`), sobe em segundo plano com segurança.
+  - **Empacotamento seguro em passada única:** calcula o `SHA-256` enquanto cria o ZIP, verifica mounts ativos antes/durante/depois e revalida `size`, `mtime`, `inode` e quantidade de arquivos — abortando se algo mudar no meio da leitura.
+- **Upload Resumível para saves grandes:** saves acima de `4 MB` usam **`uploadType=resumable`** da API do Google Drive em fatias de `8 MB` (`Content-Range`) com retomada automática em quedas de rede, mantendo **1 único `.zip` atômico e íntegro** por jogo no Drive.
+- **Restauração atômica e backup local obrigatório:** toda restauração valida `Content-Length`, cria backup local automático (mantendo os 3 mais recentes por jogo), extrai em diretório de *staging* no mesmo filesystem, valida o `SHA-256` integral contra o `manifest.json`, preserva o `mtime` original e faz `rename()` atômico com rollback em caso de erro.
+
+---
+
+## Arquitetura
+
+- **Daemon nativo (`savemysave-ps5.elf`):** compilado com `ps5-payload-sdk` + `mbedTLS` estático; hospeda a WebUI na porta `8089` e executa a thread de Auto-Sync.
+- **Atalho na aba Mídia (`SMSV00001`):** registrado via `install-tile.elf` (`sceAppInstUtilAppInstallAll`), abrindo `http://127.0.0.1:8089/` no `SceNKWebProcess`.
+
+### Estrutura no Google Drive
+```text
+Meu Drive/
+  savemysaves-ps5/
+    <nome_do_perfil>/
+      manifest.json
+      <TITLE_ID>_PS5.zip
+      <TITLE_ID>_PS4.zip
+```
+
+### Caminhos Locais no PS5
+- `/data/pldmgr/payloads/local/savemysave/savemysave-ps5.elf` — binário do daemon (autoload do Payload Manager)
+- `/user/app/SMSV00001/sce_sys/{param.json, icon0.png}` — tile na aba Mídia
+- `/data/savemysave/config.json` — tokens OAuth e configurações
+- `/data/savemysave/backups/` — backups `.zip` automáticos pré-restauração
+- `/data/savemysave/cache/` — cache de nomes e capas de jogos
+
+---
+
+## Como Compilar
+
+### 1. Credenciais Google OAuth
+1. Crie um Client ID OAuth 2.0 do tipo **TVs and Limited Input devices** no Google Cloud Console (com a **Google Drive API** ativada).
+2. Copie `oauth.env.example` para `oauth.env` e preencha `SAVEMYSAVE_CLIENT_ID` e `SAVEMYSAVE_CLIENT_SECRET`.
+
+### 2. Compilar via Docker
+Construa a imagem uma única vez (requer `ps5-dev:latest` com `ps5-payload-sdk`):
+```bash
+docker build -t savemysave-dev:latest .
+```
+
+Compile `savemysave-ps5.elf` e `install-tile.elf`:
+```bash
+docker run --rm -v "${PWD}:/work" savemysave-dev:latest make clean all
+```
+
+### 3. Enviar para o PS5
+Com FTP (`:2121`) e ELF Loader (`:9021`) ativos no PS5:
+```bash
+python deploy.py <IP_DO_PS5>
+```
+
+---
+
+## Configurações (`/data/savemysave/config.json`)
+
+| Chave | Padrão | Descrição |
+| :--- | :---: | :--- |
+| `language` | `"pt-BR"` | Idioma da interface (`"pt-BR"` ou `"en-US"`). Alterável pela TV. |
+| `auto_sync_enabled` | `true` | Ativa o Auto-Sync em segundo plano (boot, abertura, fechamento e periódico). |
+| `auto_sync_delay_sec` | `20` | Tempo de estabilização (segundos) antes de enviar após parar de alterar. |
+| `auto_sync_interval_sec` | `900` | Intervalo do sync periódico durante o jogo em segundos (padrão: 15 min). |
+| `auto_sync_ingame_max_mb` | `512` | Tamanho máximo (MB) para sync periódico em jogo (`0` = ilimitado). |
+| `auto_backup_before_restore` | `true` | Cria backup local `.zip` antes de sobrescrever o save ao restaurar. |
+| `bind_loopback_only` | `false` | Defina `true` para restringir a WebUI apenas a `127.0.0.1` (bloqueia acesso pela LAN). |
+
+---
+
+## Documentação Técnica
+Consulte o [SDD.md](SDD.md) para detalhes da arquitetura, auditoria de hardening e roadmap.

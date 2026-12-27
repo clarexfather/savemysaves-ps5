@@ -1,0 +1,1993 @@
+#include "cJSON.h"
+#include "config.h"
+#include "gdrive.h"
+#include "meta_cache.h"
+#include "saves.h"
+#include "sync.h"
+#include "qrcode_js.h"
+#include "webui.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
+#include <sys/user.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SMS_HTTP_PORT        8089
+#define SMS_PROC_NAME        "Save-My-Saves.elf"
+#define SMS_PROC_NAME_LEGACY "savemysave-ps5.elf"
+#define SMS_MAX_HTTP_CLIENTS 16
+#define SMS_RESTORE_RING_SZ  32
+
+typedef struct {
+    uint32_t app_id;
+    uint64_t unknown1;
+    uint32_t app_type;
+    char     title_id[10];
+    char     unknown2[0x3c];
+} SmsAppInfo;
+
+int sceKernelSetProcessName(const char *);
+int sceKernelGetAppInfo(pid_t pid, SmsAppInfo *info);
+
+static bool is_title_running(const char *title_id) {
+    if (!title_id || !title_id[0]) return false;
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
+    size_t sz = 0;
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) return false;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) return false;
+    bool running = false;
+    if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0) {
+        for (uint8_t *p = buf; p < buf + sz;) {
+            struct kinfo_proc *ki = (struct kinfo_proc *)p;
+            if (ki->ki_structsize <= 0) break;
+            uint8_t ai[0x80];
+            memset(ai, 0, sizeof(ai));
+            if (sceKernelGetAppInfo(ki->ki_pid, (SmsAppInfo *)ai) == 0 &&
+                memcmp(ai + 0x10, title_id, 9) == 0) {
+                running = true;
+                break;
+            }
+            p += ki->ki_structsize;
+        }
+    }
+    free(buf);
+    return running;
+}
+
+typedef struct {
+    char uid[32];
+    char title_id[32];
+    bool is_ps5;
+    bool require_game_closed;
+} UploadGuard;
+
+static bool upload_guard_aborted(void *ud) {
+    const UploadGuard *g = (const UploadGuard *)ud;
+    if (saves_is_mounted(g->uid, g->title_id, g->is_ps5)) return true;
+    if (g->require_game_closed && is_title_running(g->title_id)) return true;
+    return false;
+}
+
+static char *build_debug_mounts_json(void) {
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return NULL;
+
+    char *mstr = saves_debug_mounts_json();
+    cJSON *marr = mstr ? cJSON_Parse(mstr) : NULL;
+    free(mstr);
+    cJSON_AddItemToObject(root, "mounts", marr ? marr : cJSON_CreateArray());
+
+    cJSON *running = cJSON_CreateArray();
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
+    size_t sz = 0;
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) == 0 && sz > 0) {
+        uint8_t *buf = (uint8_t *)malloc(sz);
+        if (buf && sysctl(mib, 4, buf, &sz, NULL, 0) == 0) {
+            for (uint8_t *p = buf; p < buf + sz;) {
+                struct kinfo_proc *ki = (struct kinfo_proc *)p;
+                if (ki->ki_structsize <= 0) break;
+                uint8_t ai[0x80];
+                memset(ai, 0, sizeof(ai));
+                if (sceKernelGetAppInfo(ki->ki_pid, (SmsAppInfo *)ai) == 0) {
+                    char tid[10];
+                    memcpy(tid, ai + 0x10, 9);
+                    tid[9] = '\0';
+                    if (strncmp(tid, "PPSA", 4) == 0 || strncmp(tid, "CUSA", 4) == 0) {
+                        cJSON *o = cJSON_CreateObject();
+                        cJSON_AddNumberToObject(o, "pid", ki->ki_pid);
+                        cJSON_AddStringToObject(o, "comm", ki->ki_comm);
+                        cJSON_AddStringToObject(o, "title_id", tid);
+                        cJSON_AddItemToArray(running, o);
+                    }
+                }
+                p += ki->ki_structsize;
+            }
+        }
+        free(buf);
+    }
+    cJSON_AddItemToObject(root, "running_titles", running);
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+static void kill_previous_instance(void) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0 };
+    pid_t mypid = getpid();
+    size_t sz = 0;
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) return;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) return;
+    if (sysctl(mib, 4, buf, &sz, NULL, 0) == 0) {
+        for (uint8_t *p = buf; p < buf + sz;) {
+            struct kinfo_proc *ki = (struct kinfo_proc *)p;
+            if (ki->ki_structsize <= 0) break;
+            if (ki->ki_pid != mypid &&
+                (strcmp(ki->ki_comm, SMS_PROC_NAME) == 0 ||
+                 strcmp(ki->ki_comm, SMS_PROC_NAME_LEGACY) == 0)) {
+                kill(ki->ki_pid, SIGTERM);
+            }
+            p += ki->ki_structsize;
+        }
+    }
+    free(buf);
+    usleep(200000);
+}
+
+typedef struct {
+    char unused[45];
+    char message[3075];
+} NotifyReq;
+
+int sceKernelSendNotificationRequest(int, NotifyReq *, size_t, int);
+
+static void ps5_notify(const char *fmt, ...) {
+    NotifyReq req;
+    memset(&req, 0, sizeof(req));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(req.message, sizeof(req.message), fmt, ap);
+    va_end(ap);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+typedef enum {
+    JOB_NONE = 0,
+    JOB_REFRESH_CLOUD,
+    JOB_UPLOAD_ONE,
+    JOB_DOWNLOAD_ONE,
+    JOB_SYNC_ALL,
+    JOB_DOWNLOAD_ALL,
+    JOB_UPLOAD_ALL,
+    JOB_SYNC_SELECTED,
+    JOB_DEVICE_AUTH
+} JobKind;
+
+typedef struct {
+    char title_id[32];
+    bool is_ps5;
+} TargetKey;
+
+typedef struct {
+    char uid[32];
+    char title_id[32];
+    bool is_ps5;
+    int64_t mtime;
+} RestoredMark;
+
+typedef struct {
+    pthread_mutex_t mu;
+    bool busy;
+    bool cancel_auth;
+    JobKind job;
+    TargetKey target_key;
+    TargetKey sel_targets[SMS_MAX_SAVES];
+    int sel_count;
+    bool sel_download;
+
+    AppConfig cfg;
+    CloudManifest manifest;
+    LocalSave locals[SMS_MAX_SAVES];
+    int local_count;
+
+    UserProfile users[SMS_MAX_USERS];
+    int user_count;
+    int active_user;
+
+    SyncItem items[SMS_MAX_SAVES];
+    int item_count;
+
+    bool cloud_loaded;
+    bool meta_running;
+    int meta_ver;
+    bool catchup_requested;
+    bool auto_sync_running;
+    int64_t last_catchup_at;
+    char status_bar[256];
+
+    char modal[32]; /* "", "PROGRESS", "DEVICE_AUTH", "MESSAGE" */
+    char modal_title[128];
+    char modal_msg[512];
+    char progress_stage[128];
+    char progress_file[160];
+    int progress_files_done;
+    int progress_files_total;
+    uint64_t progress_done;
+    uint64_t progress_total;
+
+    DeviceAuthSession auth_sess;
+
+    RestoredMark restored[SMS_RESTORE_RING_SZ];
+    int restored_pos;
+} App;
+
+static App g_app;
+static pthread_mutex_t g_http_cnt_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_http_active_clients = 0;
+
+static const char *sync_state_key(SyncState st) {
+    switch (st) {
+        case SYNC_LOCAL_ONLY:  return "LOCAL_ONLY";
+        case SYNC_CLOUD_ONLY:  return "CLOUD_ONLY";
+        case SYNC_SYNCED:      return "SYNCED";
+        case SYNC_LOCAL_NEWER: return "LOCAL_NEWER";
+        case SYNC_CLOUD_NEWER: return "CLOUD_NEWER";
+        case SYNC_CONFLICT:    return "CONFLICT";
+        default:               return "LOCAL_ONLY";
+    }
+}
+
+static void record_restored_locked(App *app, const char *uid, const char *tid, bool is_ps5, int64_t mtime) {
+    RestoredMark *rm = &app->restored[app->restored_pos % SMS_RESTORE_RING_SZ];
+    snprintf(rm->uid, sizeof(rm->uid), "%s", uid);
+    snprintf(rm->title_id, sizeof(rm->title_id), "%s", tid);
+    rm->is_ps5 = is_ps5;
+    rm->mtime = mtime;
+    app->restored_pos++;
+}
+
+static bool was_just_restored_locked(const App *app, const char *uid, const char *tid, bool is_ps5, int64_t mtime) {
+    for (int i = 0; i < SMS_RESTORE_RING_SZ; i++) {
+        const RestoredMark *rm = &app->restored[i];
+        if (rm->title_id[0] &&
+            strcmp(rm->uid, uid) == 0 &&
+            strcmp(rm->title_id, tid) == 0 &&
+            rm->is_ps5 == is_ps5 &&
+            llabs(rm->mtime - mtime) <= 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void merge_cfg_tokens_locked(App *app, const AppConfig *snap) {
+    if (snap->access_token[0]) {
+        snprintf(app->cfg.access_token, sizeof(app->cfg.access_token), "%s", snap->access_token);
+        app->cfg.token_expires_at = snap->token_expires_at;
+    }
+    if (snap->refresh_token[0]) {
+        snprintf(app->cfg.refresh_token, sizeof(app->cfg.refresh_token), "%s", snap->refresh_token);
+    }
+    if (snap->root_folder_id[0]) {
+        snprintf(app->cfg.root_folder_id, sizeof(app->cfg.root_folder_id), "%s", snap->root_folder_id);
+    }
+}
+
+static void job_progress(const char *stage, uint64_t done, uint64_t total, void *ud) {
+    App *app = (App *)ud;
+    pthread_mutex_lock(&app->mu);
+    snprintf(app->progress_stage, sizeof(app->progress_stage), "%s", stage);
+    app->progress_done = done;
+    app->progress_total = total;
+    pthread_mutex_unlock(&app->mu);
+}
+
+static void refresh_local_locked(App *app) {
+    if (app->user_count <= 0) {
+        app->local_count = 0;
+        app->item_count = 0;
+        return;
+    }
+    const char *uid = app->users[app->active_user].uid;
+    app->local_count = saves_scan_user(uid, app->locals, SMS_MAX_SAVES);
+    app->item_count = sync_merge(app->locals, app->local_count,
+                                 app->cloud_loaded ? &app->manifest : NULL,
+                                 app->items, SMS_MAX_SAVES);
+}
+
+static int find_item_locked(const App *app, const char *tid, bool is_ps5) {
+    for (int i = 0; i < app->item_count; i++) {
+        if (strcmp(app->items[i].title_id, tid) == 0 && app->items[i].is_ps5 == is_ps5) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void *worker_thread(void *arg) {
+    App *app = (App *)arg;
+    char err[256] = {0};
+
+    pthread_mutex_lock(&app->mu);
+    JobKind job = app->job;
+    TargetKey tkey = app->target_key;
+    AppConfig cfg_snap = app->cfg;
+    char uid[32] = {0};
+    char uname[64] = {0};
+    if (app->user_count > 0) {
+        snprintf(uid, sizeof(uid), "%s", app->users[app->active_user].uid);
+        snprintf(uname, sizeof(uname), "%s", app->users[app->active_user].username);
+    }
+    pthread_mutex_unlock(&app->mu);
+
+    if (job == JOB_REFRESH_CLOUD) {
+        job_progress("Consultando manifest.json no Google Drive...", 0, 0, app);
+        CloudManifest *cm = (CloudManifest *)calloc(1, sizeof(CloudManifest));
+        if (!cm) {
+            pthread_mutex_lock(&app->mu);
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title), "Erro de memória");
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "Memória insuficiente ao consultar o Google Drive.");
+            app->busy = false;
+            pthread_mutex_unlock(&app->mu);
+            return NULL;
+        }
+        bool ok = gdrive_load_manifest(&cfg_snap, uid, uname, cm, err, sizeof(err));
+        pthread_mutex_lock(&app->mu);
+        merge_cfg_tokens_locked(app, &cfg_snap);
+        if (ok) {
+            app->manifest = *cm;
+            app->cloud_loaded = true;
+            if (app->cfg.last_sync_at == 0) {
+                for (int i = 0; i < cm->count; i++) {
+                    if (cm->items[i].uploaded_at > app->cfg.last_sync_at) {
+                        app->cfg.last_sync_at = cm->items[i].uploaded_at;
+                    }
+                }
+            }
+            refresh_local_locked(app);
+            snprintf(app->status_bar, sizeof(app->status_bar),
+                     cm->count == 1 ? "Nuvem verificada (1 save no Google Drive)."
+                                    : "Nuvem verificada (%d saves no Google Drive).",
+                     cm->count);
+            app->modal[0] = '\0';
+        } else {
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title), "Erro ao conectar ao Google Drive");
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s", err[0] ? err : "Não foi possível consultar a nuvem.");
+        }
+        app->busy = false;
+        pthread_mutex_unlock(&app->mu);
+        free(cm);
+        return NULL;
+    }
+
+    if (job == JOB_UPLOAD_ONE || job == JOB_DOWNLOAD_ONE) {
+        CloudManifest *cm = (CloudManifest *)calloc(1, sizeof(CloudManifest));
+        pthread_mutex_lock(&app->mu);
+        int idx = find_item_locked(app, tkey.title_id, tkey.is_ps5);
+        if (idx < 0 || !cm) {
+            app->modal[0] = '\0';
+            app->busy = false;
+            pthread_mutex_unlock(&app->mu);
+            free(cm);
+            return NULL;
+        }
+        SyncItem item = app->items[idx];
+        *cm = app->manifest;
+        snprintf(app->progress_file, sizeof(app->progress_file), "%s (%s_%s.zip)",
+                 item.title_name, item.title_id, item.is_ps5 ? "PS5" : "PS4");
+        app->progress_files_done = 0;
+        app->progress_files_total = 1;
+        pthread_mutex_unlock(&app->mu);
+
+        bool ok = false;
+        if (is_title_running(item.title_id)) {
+            snprintf(err, sizeof(err),
+                     job == JOB_UPLOAD_ONE
+                         ? "Feche o jogo %s antes de enviar o save para evitar corrupção!"
+                         : "Feche o jogo %s antes de restaurar o save!",
+                     item.title_name);
+        } else if (!saves_wait_if_mounted(uid, item.title_id, item.is_ps5, 20, job_progress, app)) {
+            snprintf(err, sizeof(err),
+                     "O save de %s ainda está em uso pelo sistema. Tente novamente em instantes.",
+                     item.title_name);
+        } else if (job == JOB_UPLOAD_ONE) {
+            UploadGuard guard;
+            memset(&guard, 0, sizeof(guard));
+            snprintf(guard.uid, sizeof(guard.uid), "%s", uid);
+            snprintf(guard.title_id, sizeof(guard.title_id), "%s", item.title_id);
+            guard.is_ps5 = item.is_ps5;
+            guard.require_game_closed = true;
+            ok = sync_upload_item_ex(&cfg_snap, uid, uname, cm, &item,
+                                     upload_guard_aborted, &guard,
+                                     job_progress, app, err, sizeof(err));
+        } else {
+            ok = sync_download_item(&cfg_snap, uid, &item,
+                                    job_progress, app, err, sizeof(err));
+        }
+
+        pthread_mutex_lock(&app->mu);
+        merge_cfg_tokens_locked(app, &cfg_snap);
+        if (ok) {
+            if (job == JOB_UPLOAD_ONE) {
+                app->manifest = *cm;
+                app->cloud_loaded = true;
+            } else {
+                record_restored_locked(app, uid, item.title_id, item.is_ps5, item.cloud.mtime);
+            }
+            app->progress_files_done = 1;
+            app->cfg.last_sync_at = (int64_t)time(NULL);
+            config_save(&app->cfg);
+            refresh_local_locked(app);
+            snprintf(app->status_bar, sizeof(app->status_bar),
+                     "%s: %s concluído com sucesso!",
+                     item.title_name,
+                     job == JOB_UPLOAD_ONE ? "envio" : "restauração");
+            app->modal[0] = '\0';
+        } else {
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title),
+                     job == JOB_UPLOAD_ONE ? "Falha ao Enviar Save" : "Falha ao Baixar Save");
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s", err[0] ? err : "Erro desconhecido.");
+        }
+        app->busy = false;
+        pthread_mutex_unlock(&app->mu);
+        free(cm);
+        return NULL;
+    }
+
+    if (job == JOB_SYNC_ALL || job == JOB_DOWNLOAD_ALL || job == JOB_UPLOAD_ALL || job == JOB_SYNC_SELECTED) {
+        TargetKey list_keys[SMS_MAX_SAVES];
+        int list_mode[SMS_MAX_SAVES]; /* 1 = upload, 2 = download */
+        int to_process = 0;
+
+        CloudManifest *cm = (CloudManifest *)calloc(1, sizeof(CloudManifest));
+        pthread_mutex_lock(&app->mu);
+        if (!cm) {
+            app->modal[0] = '\0';
+            app->busy = false;
+            pthread_mutex_unlock(&app->mu);
+            return NULL;
+        }
+        *cm = app->manifest;
+
+        if (job == JOB_SYNC_SELECTED) {
+            for (int k = 0; k < app->sel_count && to_process < SMS_MAX_SAVES; k++) {
+                int i = find_item_locked(app, app->sel_targets[k].title_id, app->sel_targets[k].is_ps5);
+                if (i < 0) continue;
+                const SyncItem *it = &app->items[i];
+                if (app->sel_download && it->has_cloud) {
+                    list_keys[to_process] = app->sel_targets[k];
+                    list_mode[to_process++] = 2;
+                } else if (!app->sel_download && it->has_local) {
+                    list_keys[to_process] = app->sel_targets[k];
+                    list_mode[to_process++] = 1;
+                }
+            }
+        } else {
+            for (int i = 0; i < app->item_count && to_process < SMS_MAX_SAVES; i++) {
+                const SyncItem *it = &app->items[i];
+                TargetKey tk;
+                snprintf(tk.title_id, sizeof(tk.title_id), "%s", it->title_id);
+                tk.is_ps5 = it->is_ps5;
+                if (job == JOB_DOWNLOAD_ALL) {
+                    if (it->has_cloud) {
+                        list_keys[to_process] = tk;
+                        list_mode[to_process++] = 2;
+                    }
+                } else if (job == JOB_UPLOAD_ALL) {
+                    if (it->has_local) {
+                        list_keys[to_process] = tk;
+                        list_mode[to_process++] = 1;
+                    }
+                } else {
+                    if (it->state == SYNC_LOCAL_ONLY || it->state == SYNC_LOCAL_NEWER) {
+                        list_keys[to_process] = tk;
+                        list_mode[to_process++] = 1;
+                    } else if (it->state == SYNC_CLOUD_ONLY || it->state == SYNC_CLOUD_NEWER) {
+                        list_keys[to_process] = tk;
+                        list_mode[to_process++] = 2;
+                    }
+                }
+            }
+        }
+        app->progress_files_done = 0;
+        app->progress_files_total = to_process;
+        pthread_mutex_unlock(&app->mu);
+
+        int synced = 0, failed = 0;
+        char last_err[256] = {0};
+        for (int k = 0; k < to_process; k++) {
+            pthread_mutex_lock(&app->mu);
+            int i = find_item_locked(app, list_keys[k].title_id, list_keys[k].is_ps5);
+            if (i < 0) {
+                pthread_mutex_unlock(&app->mu);
+                continue;
+            }
+            SyncItem item = app->items[i];
+            snprintf(app->progress_file, sizeof(app->progress_file), "%s (%s_%s.zip)",
+                     item.title_name, item.title_id, item.is_ps5 ? "PS5" : "PS4");
+            pthread_mutex_unlock(&app->mu);
+
+            err[0] = '\0';
+            bool ok = false;
+            if (is_title_running(item.title_id)) {
+                snprintf(err, sizeof(err), "Jogo %s está aberto (ignorado por segurança).", item.title_name);
+            } else if (!saves_wait_if_mounted(uid, item.title_id, item.is_ps5, 20, job_progress, app)) {
+                snprintf(err, sizeof(err), "Save de %s está em uso pelo sistema (ignorado).", item.title_name);
+            } else if (list_mode[k] == 1) {
+                UploadGuard guard;
+                memset(&guard, 0, sizeof(guard));
+                snprintf(guard.uid, sizeof(guard.uid), "%s", uid);
+                snprintf(guard.title_id, sizeof(guard.title_id), "%s", item.title_id);
+                guard.is_ps5 = item.is_ps5;
+                guard.require_game_closed = true;
+                ok = sync_upload_item_ex(&cfg_snap, uid, uname, cm, &item,
+                                         upload_guard_aborted, &guard,
+                                         job_progress, app, err, sizeof(err));
+            } else {
+                ok = sync_download_item(&cfg_snap, uid, &item,
+                                        job_progress, app, err, sizeof(err));
+            }
+            if (ok) {
+                synced++;
+                if (list_mode[k] == 2) {
+                    pthread_mutex_lock(&app->mu);
+                    record_restored_locked(app, uid, item.title_id, item.is_ps5, item.cloud.mtime);
+                    pthread_mutex_unlock(&app->mu);
+                }
+            } else {
+                failed++;
+                if (err[0]) snprintf(last_err, sizeof(last_err), "%s", err);
+            }
+            pthread_mutex_lock(&app->mu);
+            app->progress_files_done = k + 1;
+            pthread_mutex_unlock(&app->mu);
+        }
+
+        pthread_mutex_lock(&app->mu);
+        merge_cfg_tokens_locked(app, &cfg_snap);
+        if (synced > 0) {
+            app->manifest = *cm;
+            app->cloud_loaded = true;
+            app->cfg.last_sync_at = (int64_t)time(NULL);
+            config_save(&app->cfg);
+        }
+        refresh_local_locked(app);
+        if (to_process == 0) {
+            snprintf(app->status_bar, sizeof(app->status_bar),
+                     "Nenhum save pendente para processar.");
+            app->modal[0] = '\0';
+        } else if (failed > 0) {
+            snprintf(app->status_bar, sizeof(app->status_bar),
+                     "Concluído com avisos: %d %s, %d %s.",
+                     synced, synced == 1 ? "processado" : "processados",
+                     failed, failed == 1 ? "erro" : "erros");
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title), "Sincronização concluída com avisos");
+            snprintf(app->modal_msg, sizeof(app->modal_msg),
+                     "%d %s com sucesso e %d com falha.\nÚltimo aviso: %s",
+                     synced, synced == 1 ? "save processado" : "saves processados",
+                     failed, last_err[0] ? last_err : "erro de comunicação ou disco.");
+        } else {
+            snprintf(app->status_bar, sizeof(app->status_bar),
+                     synced == 1 ? "Concluído: 1 save processado com sucesso."
+                                 : "Concluído: %d saves processados com sucesso.",
+                     synced);
+            app->modal[0] = '\0';
+        }
+        app->busy = false;
+        pthread_mutex_unlock(&app->mu);
+        free(cm);
+        return NULL;
+    }
+
+    if (job == JOB_DEVICE_AUTH) {
+        DeviceAuthSession sess;
+        if (!gdrive_start_device_auth(&cfg_snap, &sess, err, sizeof(err))) {
+            pthread_mutex_lock(&app->mu);
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title), "Erro ao conectar ao Google");
+            snprintf(app->modal_msg, sizeof(app->modal_msg), "%s", err[0] ? err : "Falha na autenticação.");
+            app->busy = false;
+            pthread_mutex_unlock(&app->mu);
+            return NULL;
+        }
+
+        pthread_mutex_lock(&app->mu);
+        app->auth_sess = sess;
+        snprintf(app->modal, sizeof(app->modal), "DEVICE_AUTH");
+        snprintf(app->modal_title, sizeof(app->modal_title), "Conectar Conta Google");
+        pthread_mutex_unlock(&app->mu);
+
+        int interval = sess.interval > 0 ? sess.interval : 5;
+        for (;;) {
+            for (int s = 0; s < interval * 10; s++) {
+                usleep(100000);
+                pthread_mutex_lock(&app->mu);
+                bool cancel = app->cancel_auth;
+                pthread_mutex_unlock(&app->mu);
+                if (cancel) {
+                    pthread_mutex_lock(&app->mu);
+                    app->modal[0] = '\0';
+                    app->busy = false;
+                    pthread_mutex_unlock(&app->mu);
+                    return NULL;
+                }
+            }
+
+            err[0] = '\0';
+            DevicePollResult pr = gdrive_poll_device_auth(&cfg_snap, &sess, err, sizeof(err));
+            if (pr == POLL_PENDING) continue;
+
+            if (pr == POLL_SUCCESS) {
+                CloudManifest *cm = (CloudManifest *)calloc(1, sizeof(CloudManifest));
+                bool loaded = cm && gdrive_load_manifest(&cfg_snap, uid, uname, cm, err, sizeof(err));
+                pthread_mutex_lock(&app->mu);
+                merge_cfg_tokens_locked(app, &cfg_snap);
+                config_save(&app->cfg);
+                if (loaded) {
+                    app->manifest = *cm;
+                    app->cloud_loaded = true;
+                    refresh_local_locked(app);
+                    snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+                    snprintf(app->modal_title, sizeof(app->modal_title), "Google Drive conectado!");
+                    snprintf(app->modal_msg, sizeof(app->modal_msg),
+                             "Conta conectada com sucesso! Pasta savemysaves-ps5 pronta para sincronizar seus saves.");
+                    snprintf(app->status_bar, sizeof(app->status_bar),
+                             "Google Drive conectado (pasta savemysaves-ps5).");
+                } else {
+                    snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+                    snprintf(app->modal_title, sizeof(app->modal_title), "Conectado com aviso");
+                    snprintf(app->modal_msg, sizeof(app->modal_msg),
+                             "Sua conta Google foi conectada, mas não foi possível ler a nuvem agora: %s",
+                             err[0] ? err : "tente verificar novamente.");
+                    snprintf(app->status_bar, sizeof(app->status_bar),
+                             "Conta conectada. Use 'Verificar dados na nuvem' para tentar novamente.");
+                }
+                free(cm);
+            } else {
+                pthread_mutex_lock(&app->mu);
+                snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+                snprintf(app->modal_title, sizeof(app->modal_title), "Autorização interrompida");
+                snprintf(app->modal_msg, sizeof(app->modal_msg),
+                         "%s", err[0] ? err : "Código expirado ou acesso negado.");
+            }
+            app->busy = false;
+            pthread_mutex_unlock(&app->mu);
+            return NULL;
+        }
+    }
+
+    return NULL;
+}
+
+static void *meta_enrich_thread(void *arg) {
+    App *app = (App *)arg;
+    typedef struct { char tid[32]; bool is_ps5; } Target;
+    Target targets[SMS_MAX_SAVES];
+    int tcount = 0;
+
+    pthread_mutex_lock(&app->mu);
+    for (int i = 0; i < app->item_count && tcount < SMS_MAX_SAVES; i++) {
+        const SyncItem *it = &app->items[i];
+        char local_ic[256];
+        snprintf(local_ic, sizeof(local_ic), "/user/appmeta/%s/icon0.png", it->title_id);
+        struct stat st;
+        bool has_local_ic = (stat(local_ic, &st) == 0);
+        bool need_title = (strcmp(it->title_name, it->title_id) == 0);
+        bool need_icon  = (!has_local_ic && !meta_cache_has_icon(it->title_id));
+        if (need_title || need_icon) {
+            snprintf(targets[tcount].tid, sizeof(targets[tcount].tid), "%s", it->title_id);
+            targets[tcount].is_ps5 = it->is_ps5;
+            tcount++;
+        }
+    }
+    pthread_mutex_unlock(&app->mu);
+
+    for (int i = 0; i < tcount; i++) {
+        char title[128] = {0};
+        if (meta_cache_fetch_online(targets[i].tid, targets[i].is_ps5, title, sizeof(title))) {
+            pthread_mutex_lock(&app->mu);
+            for (int j = 0; j < app->item_count; j++) {
+                if (strcmp(app->items[j].title_id, targets[i].tid) == 0 && title[0]) {
+                    snprintf(app->items[j].title_name, sizeof(app->items[j].title_name), "%s", title);
+                }
+            }
+            for (int j = 0; j < app->local_count; j++) {
+                if (strcmp(app->locals[j].title_id, targets[i].tid) == 0 && title[0]) {
+                    snprintf(app->locals[j].title_name, sizeof(app->locals[j].title_name), "%s", title);
+                }
+            }
+            app->meta_ver++;
+            pthread_mutex_unlock(&app->mu);
+        }
+    }
+
+    pthread_mutex_lock(&app->mu);
+    app->meta_running = false;
+    pthread_mutex_unlock(&app->mu);
+    return NULL;
+}
+
+static void trigger_meta_enrich(App *app) {
+    pthread_mutex_lock(&app->mu);
+    if (app->meta_running) {
+        pthread_mutex_unlock(&app->mu);
+        return;
+    }
+    app->meta_running = true;
+    pthread_mutex_unlock(&app->mu);
+
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    if (pthread_create(&th, &attr, meta_enrich_thread, app) == 0) {
+        pthread_detach(th);
+    } else {
+        pthread_mutex_lock(&app->mu);
+        app->meta_running = false;
+        pthread_mutex_unlock(&app->mu);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+typedef struct {
+    char uid[32];
+    char title_id[32];
+    bool is_ps5;
+    int64_t last_mtime;
+    int64_t closed_at;
+    int64_t first_dirty_at;
+    int64_t last_ingame_sync_at;
+    bool pending;
+    int retry_count;
+    int64_t next_retry_at;
+    bool error_notified;
+} WatchEntry;
+
+static int backoff_seconds(int retry_count) {
+    static const int steps[] = { 30, 120, 600, 1800 };
+    if (retry_count <= 0) return steps[0];
+    if (retry_count >= 4) return steps[3];
+    return steps[retry_count - 1];
+}
+
+static int find_or_add_watch(WatchEntry *watch, int *wcount, const char *uid,
+                             const char *title_id, bool is_ps5, int64_t mtime) {
+    for (int w = 0; w < *wcount; w++) {
+        if (strcmp(watch[w].uid, uid) == 0 &&
+            strcmp(watch[w].title_id, title_id) == 0 &&
+            watch[w].is_ps5 == is_ps5) {
+            return w;
+        }
+    }
+    if (*wcount >= 512) return -1;
+    int idx = (*wcount)++;
+    WatchEntry *we = &watch[idx];
+    memset(we, 0, sizeof(*we));
+    snprintf(we->uid, sizeof(we->uid), "%s", uid);
+    snprintf(we->title_id, sizeof(we->title_id), "%s", title_id);
+    we->is_ps5 = is_ps5;
+    we->last_mtime = mtime;
+    return idx;
+}
+
+static void *auto_sync_thread(void *arg) {
+    App *app = (App *)arg;
+    WatchEntry *watch = (WatchEntry *)calloc(512, sizeof(WatchEntry));
+    LocalSave *scan = (LocalSave *)calloc(SMS_MAX_SAVES, sizeof(LocalSave));
+    SyncItem *merged = (SyncItem *)calloc(SMS_MAX_SAVES, sizeof(SyncItem));
+    CloudManifest *cm = (CloudManifest *)calloc(1, sizeof(CloudManifest));
+    if (!watch || !scan || !merged || !cm) {
+        free(watch);
+        free(scan);
+        free(merged);
+        free(cm);
+        return NULL;
+    }
+    int wcount = 0;
+    bool seeded = false;
+    int boot_net_retries = 0;
+
+    for (;;) {
+        /* Sleep up to 10s, waking early if a catch-up sync was requested (boot / app open) */
+        for (int t = 0; t < 10; t++) {
+            pthread_mutex_lock(&app->mu);
+            bool want_catchup = app->catchup_requested && !app->busy &&
+                                app->cfg.auto_sync_enabled && config_is_linked(&app->cfg);
+            pthread_mutex_unlock(&app->mu);
+            if (want_catchup) break;
+            sleep(1);
+        }
+
+        pthread_mutex_lock(&app->mu);
+        bool enabled = app->cfg.auto_sync_enabled && config_is_linked(&app->cfg);
+        bool busy = app->busy;
+        bool do_catchup = app->catchup_requested;
+        int delay_sec = app->cfg.auto_sync_delay_sec > 0 ? app->cfg.auto_sync_delay_sec : 20;
+        int interval_sec = app->cfg.auto_sync_interval_sec >= 60 ? app->cfg.auto_sync_interval_sec : 900;
+        uint64_t ingame_max_bytes = app->cfg.auto_sync_ingame_max_mb * 1024ULL * 1024ULL;
+        int ucount = app->user_count;
+        UserProfile users[SMS_MAX_USERS];
+        memcpy(users, app->users, sizeof(users));
+        pthread_mutex_unlock(&app->mu);
+
+        if (!enabled || busy || ucount <= 0) continue;
+
+        /* 1. Catch-up sync (Boot via Payload Manager & App Open): upload-only (local -> cloud) */
+        if (do_catchup) {
+            pthread_mutex_lock(&app->mu);
+            if (app->busy || !app->cfg.auto_sync_enabled || !config_is_linked(&app->cfg)) {
+                pthread_mutex_unlock(&app->mu);
+                continue;
+            }
+            app->auto_sync_running = true;
+            app->catchup_requested = false;
+            AppConfig cfg_snap = app->cfg;
+            snprintf(app->status_bar, sizeof(app->status_bar),
+                     "Auto-Sync: verificando pendências para enviar ao Google Drive...");
+            pthread_mutex_unlock(&app->mu);
+
+            bool any_net_err = false;
+            int uploaded = 0;
+            int pending_deferred = 0;
+
+            for (int u = 0; u < ucount; u++) {
+                char err[256] = {0};
+                memset(cm, 0, sizeof(*cm));
+                if (!gdrive_load_manifest(&cfg_snap, users[u].uid, users[u].username, cm, err, sizeof(err))) {
+                    any_net_err = true;
+                    continue;
+                }
+
+                int n = saves_scan_user(users[u].uid, scan, SMS_MAX_SAVES);
+                int mcount = sync_merge(scan, n, cm, merged, SMS_MAX_SAVES);
+
+                pthread_mutex_lock(&app->mu);
+                merge_cfg_tokens_locked(app, &cfg_snap);
+                if (app->user_count > 0 &&
+                    strcmp(app->users[app->active_user].uid, users[u].uid) == 0) {
+                    app->manifest = *cm;
+                    app->cloud_loaded = true;
+                    if (app->cfg.last_sync_at == 0) {
+                        for (int j = 0; j < cm->count; j++) {
+                            if (cm->items[j].uploaded_at > app->cfg.last_sync_at) {
+                                app->cfg.last_sync_at = cm->items[j].uploaded_at;
+                            }
+                        }
+                    }
+                    refresh_local_locked(app);
+                }
+                pthread_mutex_unlock(&app->mu);
+
+                int64_t now_cu = (int64_t)time(NULL);
+                for (int i = 0; i < mcount; i++) {
+                    SyncItem *it = &merged[i];
+                    if (!it->has_local) continue;
+
+                    int wi = find_or_add_watch(watch, &wcount, users[u].uid,
+                                               it->title_id, it->is_ps5, it->local.latest_mtime);
+                    if (wi >= 0) {
+                        watch[wi].last_mtime = it->local.latest_mtime;
+                    }
+
+                    /* Strictly one-way: local -> cloud only */
+                    if (it->state != SYNC_LOCAL_ONLY && it->state != SYNC_LOCAL_NEWER) {
+                        if (wi >= 0) watch[wi].pending = false;
+                        continue;
+                    }
+
+                    bool running = is_title_running(it->title_id);
+                    bool mounted = saves_is_mounted(users[u].uid, it->title_id, it->is_ps5);
+                    if (mounted || (running && ((ingame_max_bytes > 0 && it->local.total_size > ingame_max_bytes) ||
+                                                (now_cu - it->local.latest_mtime < delay_sec)))) {
+                        if (wi >= 0) {
+                            watch[wi].pending = true;
+                            if (watch[wi].first_dirty_at == 0) watch[wi].first_dirty_at = now_cu;
+                        }
+                        pending_deferred++;
+                        continue;
+                    }
+
+                    /* Only claim busy during actual upload so UI stays responsive during manifest checks */
+                    pthread_mutex_lock(&app->mu);
+                    if (app->busy) {
+                        pthread_mutex_unlock(&app->mu);
+                        if (wi >= 0) watch[wi].pending = true;
+                        pending_deferred++;
+                        break;
+                    }
+                    app->busy = true;
+                    snprintf(app->status_bar, sizeof(app->status_bar),
+                             "Auto-Sync: enviando %s para o Google Drive...", it->title_name);
+                    pthread_mutex_unlock(&app->mu);
+
+                    UploadGuard guard;
+                    memset(&guard, 0, sizeof(guard));
+                    snprintf(guard.uid, sizeof(guard.uid), "%s", users[u].uid);
+                    snprintf(guard.title_id, sizeof(guard.title_id), "%s", it->title_id);
+                    guard.is_ps5 = it->is_ps5;
+                    guard.require_game_closed = !running;
+
+                    err[0] = '\0';
+                    if (sync_upload_item_ex(&cfg_snap, users[u].uid, users[u].username, cm, it,
+                                            upload_guard_aborted, &guard, NULL, NULL, err, sizeof(err))) {
+                        uploaded++;
+                        if (wi >= 0) {
+                            watch[wi].pending = false;
+                            watch[wi].retry_count = 0;
+                            watch[wi].next_retry_at = 0;
+                            watch[wi].error_notified = false;
+                            watch[wi].first_dirty_at = 0;
+                            if (running) watch[wi].last_ingame_sync_at = (int64_t)time(NULL);
+                        }
+                        pthread_mutex_lock(&app->mu);
+                        merge_cfg_tokens_locked(app, &cfg_snap);
+                        app->cfg.last_sync_at = (int64_t)time(NULL);
+                        config_save(&app->cfg);
+                        if (app->user_count > 0 &&
+                            strcmp(app->users[app->active_user].uid, users[u].uid) == 0) {
+                            app->manifest = *cm;
+                            app->cloud_loaded = true;
+                            refresh_local_locked(app);
+                        }
+                        app->busy = false;
+                        pthread_mutex_unlock(&app->mu);
+                    } else {
+                        if (wi >= 0) {
+                            watch[wi].pending = true;
+                            watch[wi].retry_count++;
+                            watch[wi].next_retry_at = (int64_t)time(NULL) + backoff_seconds(watch[wi].retry_count);
+                        }
+                        pending_deferred++;
+                        pthread_mutex_lock(&app->mu);
+                        app->busy = false;
+                        pthread_mutex_unlock(&app->mu);
+                    }
+                }
+            }
+
+            pthread_mutex_lock(&app->mu);
+            merge_cfg_tokens_locked(app, &cfg_snap);
+            if (!any_net_err) {
+                seeded = true;
+                boot_net_retries = 0;
+                app->last_catchup_at = (int64_t)time(NULL);
+                if (uploaded > 0) {
+                    snprintf(app->status_bar, sizeof(app->status_bar),
+                             uploaded == 1 ? "Auto-Sync: 1 save pendente enviado para o Google Drive."
+                                           : "Auto-Sync: %d saves pendentes enviados para o Google Drive.",
+                             uploaded);
+                } else if (pending_deferred > 0) {
+                    snprintf(app->status_bar, sizeof(app->status_bar),
+                             "Auto-Sync: %d %s aguardando liberação para envio.",
+                             pending_deferred, pending_deferred == 1 ? "save" : "saves");
+                } else {
+                    snprintf(app->status_bar, sizeof(app->status_bar),
+                             "Nuvem verificada: tudo sincronizado.");
+                }
+            } else {
+                /* PS5 Wi-Fi may still be connecting after boot: retry quickly up to ~3 min */
+                if (!seeded && boot_net_retries < 18) {
+                    boot_net_retries++;
+                    app->catchup_requested = true;
+                    snprintf(app->status_bar, sizeof(app->status_bar),
+                             "Auto-Sync: aguardando conexão com o Google Drive...");
+                } else {
+                    snprintf(app->status_bar, sizeof(app->status_bar),
+                             "Auto-Sync: falha ao conectar ao Google Drive.");
+                }
+            }
+            app->auto_sync_running = false;
+            pthread_mutex_unlock(&app->mu);
+            continue;
+        }
+
+        /* 2. Periodic local scan (detects new/modified saves) */
+        int64_t now = (int64_t)time(NULL);
+        bool active_changed = false;
+        for (int u = 0; u < ucount; u++) {
+            int n = saves_scan_user(users[u].uid, scan, SMS_MAX_SAVES);
+            for (int i = 0; i < n; i++) {
+                int idx = -1;
+                for (int w = 0; w < wcount; w++) {
+                    if (strcmp(watch[w].uid, users[u].uid) == 0 &&
+                        strcmp(watch[w].title_id, scan[i].title_id) == 0 &&
+                        watch[w].is_ps5 == scan[i].is_ps5) {
+                        idx = w;
+                        break;
+                    }
+                }
+                bool just_restored = false;
+                if (seeded) {
+                    pthread_mutex_lock(&app->mu);
+                    just_restored = was_just_restored_locked(app, users[u].uid, scan[i].title_id,
+                                                             scan[i].is_ps5, scan[i].latest_mtime);
+                    pthread_mutex_unlock(&app->mu);
+                }
+
+                if (idx < 0) {
+                    int ni = find_or_add_watch(watch, &wcount, users[u].uid,
+                                               scan[i].title_id, scan[i].is_ps5, scan[i].latest_mtime);
+                    if (ni >= 0) {
+                        watch[ni].pending = (seeded && !just_restored);
+                        if (watch[ni].pending) {
+                            watch[ni].first_dirty_at = now;
+                            active_changed = true;
+                        }
+                    }
+                } else {
+                    if (scan[i].latest_mtime > watch[idx].last_mtime) {
+                        watch[idx].last_mtime = scan[i].latest_mtime;
+                        watch[idx].closed_at = 0;
+                        watch[idx].retry_count = 0;
+                        watch[idx].next_retry_at = 0;
+                        watch[idx].error_notified = false;
+                        if (!just_restored) {
+                            if (!watch[idx].pending) watch[idx].first_dirty_at = now;
+                            watch[idx].pending = true;
+                            active_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        seeded = true;
+        if (active_changed) {
+            pthread_mutex_lock(&app->mu);
+            if (!app->busy) refresh_local_locked(app);
+            pthread_mutex_unlock(&app->mu);
+        }
+
+        /* 3. Upload pending saves: after game closes OR periodically in-game when unmounted & stable */
+        for (int w = 0; w < wcount; w++) {
+            if (!watch[w].pending) continue;
+            if (watch[w].next_retry_at > now) continue;
+
+            bool running = is_title_running(watch[w].title_id);
+            bool mounted = saves_is_mounted(watch[w].uid, watch[w].title_id, watch[w].is_ps5);
+
+            if (mounted) {
+                watch[w].closed_at = 0;
+                continue;
+            }
+
+            if (running) {
+                watch[w].closed_at = 0;
+                /* In-game periodic sync: only when unmounted, mtime stable >= delay_sec, and interval elapsed */
+                if (now - watch[w].last_mtime < delay_sec) continue;
+                int64_t ref_t = watch[w].last_ingame_sync_at > 0
+                                    ? watch[w].last_ingame_sync_at
+                                    : watch[w].first_dirty_at;
+                if (ref_t == 0) {
+                    watch[w].first_dirty_at = now;
+                    continue;
+                }
+                if (now - ref_t < interval_sec) continue;
+            } else {
+                if (watch[w].closed_at == 0) {
+                    watch[w].closed_at = now;
+                    continue;
+                }
+                if (now - watch[w].closed_at < delay_sec) {
+                    continue;
+                }
+            }
+
+            pthread_mutex_lock(&app->mu);
+            if (app->busy || !app->cfg.auto_sync_enabled || !config_is_linked(&app->cfg)) {
+                pthread_mutex_unlock(&app->mu);
+                break;
+            }
+            app->busy = true;
+            AppConfig cfg_snap = app->cfg;
+            pthread_mutex_unlock(&app->mu);
+
+            const char *uname = watch[w].uid;
+            for (int u = 0; u < ucount; u++) {
+                if (strcmp(users[u].uid, watch[w].uid) == 0) {
+                    uname = users[u].username;
+                    break;
+                }
+            }
+
+            int n = saves_scan_user(watch[w].uid, scan, SMS_MAX_SAVES);
+            LocalSave *found = NULL;
+            for (int i = 0; i < n; i++) {
+                if (strcmp(scan[i].title_id, watch[w].title_id) == 0 &&
+                    scan[i].is_ps5 == watch[w].is_ps5) {
+                    found = &scan[i];
+                    break;
+                }
+            }
+
+            bool skip_size = (found && running && ingame_max_bytes > 0 && found->total_size > ingame_max_bytes);
+            if (found && !skip_size && !saves_is_mounted(watch[w].uid, watch[w].title_id, watch[w].is_ps5)) {
+                pthread_mutex_lock(&app->mu);
+                snprintf(app->status_bar, sizeof(app->status_bar),
+                         "Auto-Sync: enviando %s para o Google Drive...", found->title_name);
+                pthread_mutex_unlock(&app->mu);
+
+                char err[256] = {0};
+                memset(cm, 0, sizeof(*cm));
+                if (gdrive_load_manifest(&cfg_snap, watch[w].uid, uname, cm, err, sizeof(err))) {
+                    SyncItem it;
+                    memset(&it, 0, sizeof(it));
+                    snprintf(it.title_id, sizeof(it.title_id), "%s", found->title_id);
+                    snprintf(it.title_name, sizeof(it.title_name), "%s", found->title_name);
+                    it.is_ps5 = found->is_ps5;
+                    it.has_local = true;
+                    it.local = *found;
+                    for (int j = 0; j < cm->count; j++) {
+                        if (strcmp(cm->items[j].title_id, it.title_id) == 0 &&
+                            cm->items[j].is_ps5 == it.is_ps5) {
+                            it.has_cloud = true;
+                            it.cloud = cm->items[j];
+                            break;
+                        }
+                    }
+
+                    UploadGuard guard;
+                    memset(&guard, 0, sizeof(guard));
+                    snprintf(guard.uid, sizeof(guard.uid), "%s", watch[w].uid);
+                    snprintf(guard.title_id, sizeof(guard.title_id), "%s", watch[w].title_id);
+                    guard.is_ps5 = watch[w].is_ps5;
+                    guard.require_game_closed = !running;
+
+                    if (sync_upload_item_ex(&cfg_snap, watch[w].uid, uname, cm, &it,
+                                            upload_guard_aborted, &guard, NULL, NULL, err, sizeof(err))) {
+                        watch[w].pending = false;
+                        watch[w].retry_count = 0;
+                        watch[w].next_retry_at = 0;
+                        watch[w].error_notified = false;
+                        watch[w].first_dirty_at = 0;
+                        if (running) watch[w].last_ingame_sync_at = (int64_t)time(NULL);
+                        pthread_mutex_lock(&app->mu);
+                        merge_cfg_tokens_locked(app, &cfg_snap);
+                        app->cfg.last_sync_at = (int64_t)time(NULL);
+                        config_save(&app->cfg);
+                        if (app->user_count > 0 &&
+                            strcmp(app->users[app->active_user].uid, watch[w].uid) == 0) {
+                            app->manifest = *cm;
+                            app->cloud_loaded = true;
+                            refresh_local_locked(app);
+                        }
+                        snprintf(app->status_bar, sizeof(app->status_bar),
+                                 "Auto-Sync: %s enviado para o Google Drive.", it.title_name);
+                        pthread_mutex_unlock(&app->mu);
+                    } else if (strstr(err, "em uso") != NULL || strstr(err, "alterado durante") != NULL) {
+                        /* Save became active mid-read: silently defer to next cycle without error notification */
+                        watch[w].closed_at = 0;
+                        watch[w].next_retry_at = (int64_t)time(NULL) + 30;
+                        pthread_mutex_lock(&app->mu);
+                        merge_cfg_tokens_locked(app, &cfg_snap);
+                        snprintf(app->status_bar, sizeof(app->status_bar),
+                                 "Auto-Sync: %s em uso; envio adiado por segurança.", it.title_name);
+                        pthread_mutex_unlock(&app->mu);
+                    } else {
+                        watch[w].retry_count++;
+                        watch[w].next_retry_at = (int64_t)time(NULL) + backoff_seconds(watch[w].retry_count);
+                        if (!watch[w].error_notified) {
+                            watch[w].error_notified = true;
+                            ps5_notify("Save My Saves: erro ao sincronizar %s", it.title_name);
+                        }
+                        pthread_mutex_lock(&app->mu);
+                        merge_cfg_tokens_locked(app, &cfg_snap);
+                        snprintf(app->status_bar, sizeof(app->status_bar),
+                                 "Auto-Sync: erro ao enviar %s (nova tentativa agendada).", it.title_name);
+                        pthread_mutex_unlock(&app->mu);
+                    }
+                } else {
+                    watch[w].retry_count++;
+                    watch[w].next_retry_at = (int64_t)time(NULL) + backoff_seconds(watch[w].retry_count);
+                    if (!watch[w].error_notified) {
+                        watch[w].error_notified = true;
+                        ps5_notify("Save My Saves: erro ao conectar ao Google Drive");
+                    }
+                    pthread_mutex_lock(&app->mu);
+                    merge_cfg_tokens_locked(app, &cfg_snap);
+                    pthread_mutex_unlock(&app->mu);
+                }
+            } else if (!found) {
+                watch[w].pending = false;
+            }
+
+            pthread_mutex_lock(&app->mu);
+            app->busy = false;
+            pthread_mutex_unlock(&app->mu);
+        }
+    }
+    return NULL;
+}
+
+static void start_job(App *app, JobKind job, const TargetKey *tkey, const char *title) {
+    pthread_mutex_lock(&app->mu);
+    if (app->busy) {
+        pthread_mutex_unlock(&app->mu);
+        return;
+    }
+    app->busy = true;
+    app->cancel_auth = false;
+    app->job = job;
+    if (tkey) {
+        app->target_key = *tkey;
+    } else {
+        memset(&app->target_key, 0, sizeof(app->target_key));
+    }
+    snprintf(app->modal, sizeof(app->modal), "PROGRESS");
+    snprintf(app->modal_title, sizeof(app->modal_title), "%s", title);
+    snprintf(app->progress_stage, sizeof(app->progress_stage), "Iniciando...");
+    app->progress_file[0] = '\0';
+    app->progress_files_done = 0;
+    app->progress_files_total = 0;
+    app->progress_done = 0;
+    app->progress_total = 0;
+    pthread_mutex_unlock(&app->mu);
+
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512 * 1024);
+    if (pthread_create(&th, &attr, worker_thread, app) == 0) {
+        pthread_detach(th);
+    } else {
+        pthread_mutex_lock(&app->mu);
+        snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+        snprintf(app->modal_title, sizeof(app->modal_title), "Erro interno");
+        snprintf(app->modal_msg, sizeof(app->modal_msg), "Não foi possível iniciar a tarefa em segundo plano.");
+        app->busy = false;
+        pthread_mutex_unlock(&app->mu);
+    }
+    pthread_attr_destroy(&attr);
+}
+
+static void trigger_device_auth_or_warn(App *app) {
+    pthread_mutex_lock(&app->mu);
+    bool has_oauth = config_has_oauth_client(&app->cfg);
+    if (!has_oauth) {
+        if (!app->busy) {
+            snprintf(app->modal, sizeof(app->modal), "MESSAGE");
+            snprintf(app->modal_title, sizeof(app->modal_title), "App sem credencial Google embutida");
+            snprintf(app->modal_msg, sizeof(app->modal_msg),
+                     "Configure o arquivo oauth.env com o Client ID do app e recompile (veja o README.md).");
+        }
+        pthread_mutex_unlock(&app->mu);
+        return;
+    }
+    pthread_mutex_unlock(&app->mu);
+    start_job(app, JOB_DEVICE_AUTH, NULL, "Conectando ao Google...");
+}
+
+static char *build_state_json(App *app) {
+    pthread_mutex_lock(&app->mu);
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "busy", app->busy);
+    cJSON_AddBoolToObject(root, "auto_sync_running", app->auto_sync_running);
+    cJSON_AddBoolToObject(root, "drive_linked", config_is_linked(&app->cfg));
+    cJSON_AddBoolToObject(root, "cloud_loaded", app->cloud_loaded);
+    cJSON_AddBoolToObject(root, "has_oauth", config_has_oauth_client(&app->cfg));
+    cJSON_AddBoolToObject(root, "auto_sync_enabled", app->cfg.auto_sync_enabled);
+    cJSON_AddStringToObject(root, "language", app->cfg.language[0] ? app->cfg.language : "pt-BR");
+    cJSON_AddStringToObject(root, "console_name", app->cfg.console_name);
+    cJSON_AddNumberToObject(root, "last_sync_at", (double)app->cfg.last_sync_at);
+    cJSON_AddNumberToObject(root, "meta_ver", app->meta_ver);
+    cJSON_AddNumberToObject(root, "active_user", app->active_user);
+    cJSON_AddStringToObject(root, "status_bar", app->status_bar);
+    cJSON_AddStringToObject(root, "modal", app->modal);
+    cJSON_AddStringToObject(root, "modal_title", app->modal_title);
+    cJSON_AddStringToObject(root, "modal_msg", app->modal_msg);
+    cJSON_AddStringToObject(root, "progress_stage", app->progress_stage);
+    cJSON_AddStringToObject(root, "progress_file", app->progress_file);
+    cJSON_AddNumberToObject(root, "progress_files_done", app->progress_files_done);
+    cJSON_AddNumberToObject(root, "progress_files_total", app->progress_files_total);
+    cJSON_AddNumberToObject(root, "progress_done", (double)app->progress_done);
+    cJSON_AddNumberToObject(root, "progress_total", (double)app->progress_total);
+    cJSON_AddStringToObject(root, "auth_url", app->auth_sess.verification_url);
+    cJSON_AddStringToObject(root, "auth_code", app->auth_sess.user_code);
+
+    cJSON *users = cJSON_CreateArray();
+    for (int i = 0; i < app->user_count; i++) {
+        cJSON *u = cJSON_CreateObject();
+        cJSON_AddStringToObject(u, "uid", app->users[i].uid);
+        cJSON_AddStringToObject(u, "username", app->users[i].username);
+        cJSON_AddItemToArray(users, u);
+    }
+    cJSON_AddItemToObject(root, "users", users);
+
+    cJSON *items = cJSON_CreateArray();
+    for (int i = 0; i < app->item_count; i++) {
+        const SyncItem *it = &app->items[i];
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "title_id", it->title_id);
+        cJSON_AddStringToObject(o, "title_name", it->title_name);
+        cJSON_AddBoolToObject(o, "is_ps5", it->is_ps5);
+        cJSON_AddBoolToObject(o, "has_local", it->has_local);
+        cJSON_AddBoolToObject(o, "has_cloud", it->has_cloud);
+        cJSON_AddNumberToObject(o, "local_size", (double)it->local.total_size);
+        cJSON_AddNumberToObject(o, "local_mtime", (double)it->local.latest_mtime);
+        cJSON_AddNumberToObject(o, "cloud_size", (double)it->cloud.size);
+        cJSON_AddNumberToObject(o, "cloud_mtime", (double)it->cloud.mtime);
+        cJSON_AddStringToObject(o, "cloud_console", it->cloud.source_console);
+        cJSON_AddStringToObject(o, "state", sync_state_key(it->state));
+        cJSON_AddItemToArray(items, o);
+    }
+    cJSON_AddItemToObject(root, "items", items);
+    pthread_mutex_unlock(&app->mu);
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    return out;
+}
+
+static void send_http(int fd, int code, const char *ctype, const char *body, size_t len) {
+    const char *status_txt = "OK";
+    if (code == 403) status_txt = "Forbidden";
+    else if (code == 404) status_txt = "Not Found";
+    else if (code == 500) status_txt = "Internal Server Error";
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 %d %s\r\n"
+                     "Content-Type: %s\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n\r\n",
+                     code, status_txt, ctype, len);
+    send(fd, hdr, (size_t)n, 0);
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = send(fd, body + sent, len - sent, 0);
+        if (w <= 0) break;
+        sent += (size_t)w;
+    }
+}
+
+static bool has_csrf_header(const char *hdrs, size_t hdr_len) {
+    const char *needle = "x-sms-req:";
+    size_t nlen = strlen(needle);
+    for (size_t i = 0; i + nlen < hdr_len; i++) {
+        if (i == 0 || hdrs[i - 1] == '\n') {
+            size_t j = 0;
+            while (j < nlen && tolower((unsigned char)hdrs[i + j]) == needle[j]) j++;
+            if (j == nlen) {
+                const char *v = hdrs + i + nlen;
+                while (*v == ' ' || *v == '\t') v++;
+                if (*v == '1') return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool is_safe_tid(const char *s) {
+    size_t len = strlen(s);
+    if (len < 4 || len > 16) return false;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void serve_game_icon(int fd, const char *tid) {
+    if (!is_safe_tid(tid)) {
+        send_http(fd, 404, "text/plain", "Not Found", 9);
+        return;
+    }
+    const char *fmts[] = {
+        "/user/appmeta/%s/icon0.png",
+        "/user/app/%s/sce_sys/icon0.png",
+        "/user/appmeta/external/%s/icon0.png",
+        SMS_CACHE_DIR "/%s.img",
+        NULL
+    };
+    char path[256];
+    FILE *f = NULL;
+    for (int i = 0; fmts[i]; i++) {
+        snprintf(path, sizeof(path), fmts[i], tid);
+        f = fopen(path, "rb");
+        if (f) break;
+    }
+    if (!f) {
+        send_http(fd, 404, "text/plain", "No Icon", 7);
+        return;
+    }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 4 * 1024 * 1024) {
+        fclose(f);
+        send_http(fd, 404, "text/plain", "No Icon", 7);
+        return;
+    }
+    char *buf = (char *)malloc((size_t)sz);
+    if (!buf) {
+        fclose(f);
+        send_http(fd, 500, "text/plain", "OOM", 3);
+        return;
+    }
+    size_t n = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    const char *mime = "image/png";
+    if (n >= 12 && memcmp(buf, "RIFF", 4) == 0 && memcmp(buf + 8, "WEBP", 4) == 0) {
+        mime = "image/webp";
+    } else if (n >= 3 && (unsigned char)buf[0] == 0xFF && (unsigned char)buf[1] == 0xD8) {
+        mime = "image/jpeg";
+    }
+    send_http(fd, 200, mime, buf, n);
+    free(buf);
+}
+
+static void handle_client(int fd) {
+    char req[8192];
+    size_t total = 0;
+    char *body = NULL;
+    char *hdr_end = NULL;
+    size_t content_len = 0;
+
+    while (total < sizeof(req) - 1) {
+        ssize_t n = recv(fd, req + total, sizeof(req) - 1 - total, 0);
+        if (n <= 0) break;
+        total += (size_t)n;
+        req[total] = '\0';
+        if (!body) {
+            hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) {
+                body = hdr_end + 4;
+                char *cl = strstr(req, "Content-Length:");
+                if (!cl) cl = strstr(req, "content-length:");
+                if (cl && cl < hdr_end) {
+                    content_len = (size_t)strtoul(cl + 15, NULL, 10);
+                }
+            }
+        }
+        if (body) {
+            size_t got_body = total - (size_t)(body - req);
+            if (got_body >= content_len) break;
+        }
+    }
+    if (total == 0) return;
+
+    char method[16] = {0}, path[256] = {0};
+    sscanf(req, "%15s %255s", method, path);
+    char *qmark = strchr(path, '?');
+    if (qmark) *qmark = '\0';
+
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/") == 0) {
+        send_http(fd, 200, "text/html; charset=utf-8", WEBUI_HTML, sizeof(WEBUI_HTML) - 1);
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/qrcode.js") == 0) {
+        send_http(fd, 200, "application/javascript", (const char *)QRCODE_JS, QRCODE_JS_LEN);
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 && strncmp(path, "/api/icon/", 10) == 0) {
+        serve_game_icon(fd, path + 10);
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/state") == 0) {
+        char *json = build_state_json(&g_app);
+        if (json) {
+            send_http(fd, 200, "application/json", json, strlen(json));
+            free(json);
+        }
+        return;
+    }
+
+    if (strcmp(method, "GET") == 0 && strcmp(path, "/api/debug/mounts") == 0) {
+        char *json = build_debug_mounts_json();
+        if (json) {
+            send_http(fd, 200, "application/json", json, strlen(json));
+            free(json);
+        } else {
+            send_http(fd, 500, "application/json", "{\"error\":\"oom\"}", 15);
+        }
+        return;
+    }
+
+    /* C3: Anti-CSRF check on all POST endpoints */
+    if (strcmp(method, "POST") == 0) {
+        size_t hdr_len = hdr_end ? (size_t)(hdr_end - req) : total;
+        if (!has_csrf_header(req, hdr_len)) {
+            send_http(fd, 403, "application/json", "{\"error\":\"csrf_header_required\"}", 32);
+            return;
+        }
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/app_open") == 0) {
+        bool start_refresh = false;
+        pthread_mutex_lock(&g_app.mu);
+        if (!g_app.busy) {
+            refresh_local_locked(&g_app);
+            bool linked = config_is_linked(&g_app.cfg);
+            int64_t now = (int64_t)time(NULL);
+            if (linked && g_app.cfg.auto_sync_enabled) {
+                if (now - g_app.last_catchup_at >= 60) {
+                    g_app.catchup_requested = true;
+                }
+            } else if (linked && !g_app.cloud_loaded) {
+                start_refresh = true;
+            }
+        }
+        pthread_mutex_unlock(&g_app.mu);
+        if (start_refresh) {
+            start_job(&g_app, JOB_REFRESH_CLOUD, NULL, "Verificando dados na nuvem");
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/refresh") == 0) {
+        pthread_mutex_lock(&g_app.mu);
+        bool linked = config_is_linked(&g_app.cfg);
+        pthread_mutex_unlock(&g_app.mu);
+        if (linked) {
+            start_job(&g_app, JOB_REFRESH_CLOUD, NULL, "Verificando dados na nuvem");
+        } else {
+            trigger_device_auth_or_warn(&g_app);
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/start") == 0) {
+        trigger_device_auth_or_warn(&g_app);
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/cancel") == 0) {
+        pthread_mutex_lock(&g_app.mu);
+        g_app.cancel_auth = true;
+        pthread_mutex_unlock(&g_app.mu);
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/auth/logout") == 0) {
+        pthread_mutex_lock(&g_app.mu);
+        if (!g_app.busy) {
+            g_app.cfg.refresh_token[0] = '\0';
+            g_app.cfg.access_token[0] = '\0';
+            g_app.cfg.token_expires_at = 0;
+            g_app.cfg.root_folder_id[0] = '\0';
+            config_save(&g_app.cfg);
+            memset(&g_app.manifest, 0, sizeof(g_app.manifest));
+            g_app.cloud_loaded = false;
+            refresh_local_locked(&g_app);
+            snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                     "Conta Google desconectada. Selecione 'Conectar Google Drive' para entrar com outra conta.");
+        }
+        pthread_mutex_unlock(&g_app.mu);
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/modal/close") == 0) {
+        pthread_mutex_lock(&g_app.mu);
+        if (!g_app.busy) g_app.modal[0] = '\0';
+        pthread_mutex_unlock(&g_app.mu);
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/user") == 0) {
+        int target = -1;
+        int delta = 0;
+        cJSON *j = body ? cJSON_Parse(body) : NULL;
+        if (j) {
+            const cJSON *idx = cJSON_GetObjectItemCaseSensitive(j, "index");
+            const cJSON *d = cJSON_GetObjectItemCaseSensitive(j, "delta");
+            if (cJSON_IsNumber(idx)) target = idx->valueint;
+            if (cJSON_IsNumber(d)) delta = d->valueint;
+            cJSON_Delete(j);
+        }
+        bool changed = false;
+        bool linked = false;
+        pthread_mutex_lock(&g_app.mu);
+        if (g_app.user_count > 0 && !g_app.busy) {
+            int next = g_app.active_user;
+            if (target >= 0 && target < g_app.user_count) {
+                next = target;
+            } else if (delta != 0 && g_app.user_count > 1) {
+                next = (g_app.active_user + delta + g_app.user_count) % g_app.user_count;
+            }
+            if (next != g_app.active_user) {
+                g_app.active_user = next;
+                g_app.cloud_loaded = false;
+                refresh_local_locked(&g_app);
+                snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                         "Perfil alterado para %s.", g_app.users[g_app.active_user].username);
+                changed = true;
+            }
+        }
+        linked = config_is_linked(&g_app.cfg);
+        pthread_mutex_unlock(&g_app.mu);
+        if (changed) trigger_meta_enrich(&g_app);
+        if (changed && linked) start_job(&g_app, JOB_REFRESH_CLOUD, NULL, "Verificando dados na nuvem");
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/config") == 0) {
+        cJSON *j = body ? cJSON_Parse(body) : NULL;
+        if (j) {
+            const cJSON *cid = cJSON_GetObjectItemCaseSensitive(j, "client_id");
+            const cJSON *csec = cJSON_GetObjectItemCaseSensitive(j, "client_secret");
+            pthread_mutex_lock(&g_app.mu);
+            if (!g_app.busy) {
+                if (cJSON_IsString(cid) && cid->valuestring && cid->valuestring[0]) {
+                    snprintf(g_app.cfg.client_id, sizeof(g_app.cfg.client_id), "%s", cid->valuestring);
+                }
+                if (cJSON_IsString(csec) && csec->valuestring && csec->valuestring[0]) {
+                    snprintf(g_app.cfg.client_secret, sizeof(g_app.cfg.client_secret), "%s", csec->valuestring);
+                }
+                config_save(&g_app.cfg);
+                snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                         "Credenciais OAuth salvas. Selecione 'Conectar Google Drive' para continuar.");
+            }
+            pthread_mutex_unlock(&g_app.mu);
+            cJSON_Delete(j);
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/language") == 0) {
+        cJSON *j = body ? cJSON_Parse(body) : NULL;
+        if (j) {
+            const cJSON *lg = cJSON_GetObjectItemCaseSensitive(j, "language");
+            if (cJSON_IsString(lg) && lg->valuestring &&
+                (strcmp(lg->valuestring, "pt-BR") == 0 || strcmp(lg->valuestring, "en-US") == 0)) {
+                pthread_mutex_lock(&g_app.mu);
+                snprintf(g_app.cfg.language, sizeof(g_app.cfg.language), "%s", lg->valuestring);
+                config_save(&g_app.cfg);
+                snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                         strcmp(g_app.cfg.language, "en-US") == 0
+                             ? "Language switched to English (US)."
+                             : "Idioma alterado para Português (BR).");
+                pthread_mutex_unlock(&g_app.mu);
+            }
+            cJSON_Delete(j);
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/autosync") == 0) {
+        cJSON *j = body ? cJSON_Parse(body) : NULL;
+        if (j) {
+            const cJSON *en = cJSON_GetObjectItemCaseSensitive(j, "enabled");
+            if (cJSON_IsBool(en)) {
+                pthread_mutex_lock(&g_app.mu);
+                if (!g_app.busy) {
+                    g_app.cfg.auto_sync_enabled = cJSON_IsTrue(en);
+                    config_save(&g_app.cfg);
+                    snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                             g_app.cfg.auto_sync_enabled
+                                 ? "Auto-Sync em segundo plano ATIVADO."
+                                 : "Auto-Sync em segundo plano DESATIVADO.");
+                }
+                pthread_mutex_unlock(&g_app.mu);
+            }
+            cJSON_Delete(j);
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/sync_all") == 0) {
+        pthread_mutex_lock(&g_app.mu);
+        bool linked = config_is_linked(&g_app.cfg);
+        pthread_mutex_unlock(&g_app.mu);
+        if (!linked) {
+            trigger_device_auth_or_warn(&g_app);
+        } else {
+            start_job(&g_app, JOB_SYNC_ALL, NULL, "Sincronizando Todos os Saves");
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/download_all") == 0) {
+        pthread_mutex_lock(&g_app.mu);
+        bool linked = config_is_linked(&g_app.cfg);
+        pthread_mutex_unlock(&g_app.mu);
+        if (!linked) {
+            trigger_device_auth_or_warn(&g_app);
+        } else {
+            start_job(&g_app, JOB_DOWNLOAD_ALL, NULL, "Baixando Todos os Saves da Nuvem");
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/upload_all") == 0) {
+        pthread_mutex_lock(&g_app.mu);
+        bool linked = config_is_linked(&g_app.cfg);
+        pthread_mutex_unlock(&g_app.mu);
+        if (!linked) {
+            trigger_device_auth_or_warn(&g_app);
+        } else {
+            start_job(&g_app, JOB_UPLOAD_ALL, NULL, "Enviando Todos os Saves para o Drive");
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/sync_selected") == 0) {
+        pthread_mutex_lock(&g_app.mu);
+        bool linked = config_is_linked(&g_app.cfg);
+        bool is_busy = g_app.busy;
+        pthread_mutex_unlock(&g_app.mu);
+        if (!linked) {
+            trigger_device_auth_or_warn(&g_app);
+        } else if (!is_busy) {
+            cJSON *j = body ? cJSON_Parse(body) : NULL;
+            if (j) {
+                const cJSON *mm = cJSON_GetObjectItemCaseSensitive(j, "mode");
+                const cJSON *tarr = cJSON_GetObjectItemCaseSensitive(j, "targets");
+                const cJSON *iarr = cJSON_GetObjectItemCaseSensitive(j, "indices");
+                bool is_dl = (cJSON_IsString(mm) && mm->valuestring && strcmp(mm->valuestring, "download") == 0);
+                pthread_mutex_lock(&g_app.mu);
+                int cnt = 0;
+                if (!g_app.busy) {
+                    g_app.sel_count = 0;
+                    g_app.sel_download = is_dl;
+                    if (cJSON_IsArray(tarr)) {
+                        int n = cJSON_GetArraySize(tarr);
+                        for (int i = 0; i < n && g_app.sel_count < SMS_MAX_SAVES; i++) {
+                            const cJSON *o = cJSON_GetArrayItem(tarr, i);
+                            const cJSON *tid = cJSON_GetObjectItemCaseSensitive(o, "title_id");
+                            const cJSON *ps5 = cJSON_GetObjectItemCaseSensitive(o, "is_ps5");
+                            if (cJSON_IsString(tid) && tid->valuestring) {
+                                TargetKey *tk = &g_app.sel_targets[g_app.sel_count++];
+                                snprintf(tk->title_id, sizeof(tk->title_id), "%s", tid->valuestring);
+                                tk->is_ps5 = cJSON_IsBool(ps5) ? cJSON_IsTrue(ps5) : true;
+                            }
+                        }
+                    } else if (cJSON_IsArray(iarr)) {
+                        int n = cJSON_GetArraySize(iarr);
+                        for (int i = 0; i < n && g_app.sel_count < SMS_MAX_SAVES; i++) {
+                            const cJSON *v = cJSON_GetArrayItem(iarr, i);
+                            if (cJSON_IsNumber(v) && v->valueint >= 0 && v->valueint < g_app.item_count) {
+                                TargetKey *tk = &g_app.sel_targets[g_app.sel_count++];
+                                snprintf(tk->title_id, sizeof(tk->title_id), "%s", g_app.items[v->valueint].title_id);
+                                tk->is_ps5 = g_app.items[v->valueint].is_ps5;
+                            }
+                        }
+                    }
+                    cnt = g_app.sel_count;
+                }
+                pthread_mutex_unlock(&g_app.mu);
+                cJSON_Delete(j);
+                if (cnt > 0) {
+                    start_job(&g_app, JOB_SYNC_SELECTED, NULL,
+                              is_dl ? "Baixando Saves Selecionados" : "Enviando Saves Selecionados");
+                }
+            }
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    if (strcmp(method, "POST") == 0 && strcmp(path, "/api/sync") == 0) {
+        int idx = -1;
+        TargetKey tk;
+        memset(&tk, 0, sizeof(tk));
+        bool has_tid = false;
+        char mode[32] = "smart";
+        cJSON *j = body ? cJSON_Parse(body) : NULL;
+        if (j) {
+            const cJSON *tid = cJSON_GetObjectItemCaseSensitive(j, "title_id");
+            const cJSON *ps5 = cJSON_GetObjectItemCaseSensitive(j, "is_ps5");
+            const cJSON *ii = cJSON_GetObjectItemCaseSensitive(j, "index");
+            const cJSON *mm = cJSON_GetObjectItemCaseSensitive(j, "mode");
+            if (cJSON_IsString(tid) && tid->valuestring && tid->valuestring[0]) {
+                snprintf(tk.title_id, sizeof(tk.title_id), "%s", tid->valuestring);
+                tk.is_ps5 = cJSON_IsBool(ps5) ? cJSON_IsTrue(ps5) : true;
+                has_tid = true;
+            }
+            if (cJSON_IsNumber(ii)) idx = ii->valueint;
+            if (cJSON_IsString(mm) && mm->valuestring) snprintf(mode, sizeof(mode), "%s", mm->valuestring);
+            cJSON_Delete(j);
+        }
+
+        pthread_mutex_lock(&g_app.mu);
+        bool linked = config_is_linked(&g_app.cfg);
+        bool is_busy = g_app.busy;
+        bool valid = false;
+        SyncState st = SYNC_SYNCED;
+        if (linked && !is_busy) {
+            int found = has_tid ? find_item_locked(&g_app, tk.title_id, tk.is_ps5) : idx;
+            if (found >= 0 && found < g_app.item_count) {
+                valid = true;
+                snprintf(tk.title_id, sizeof(tk.title_id), "%s", g_app.items[found].title_id);
+                tk.is_ps5 = g_app.items[found].is_ps5;
+                st = g_app.items[found].state;
+            }
+        }
+        pthread_mutex_unlock(&g_app.mu);
+
+        if (!linked) {
+            trigger_device_auth_or_warn(&g_app);
+        } else if (valid) {
+            if (strcmp(mode, "upload") == 0) {
+                start_job(&g_app, JOB_UPLOAD_ONE, &tk, "Enviando Save para o Drive");
+            } else if (strcmp(mode, "download") == 0) {
+                start_job(&g_app, JOB_DOWNLOAD_ONE, &tk, "Baixando Save do Drive");
+            } else {
+                if (st == SYNC_LOCAL_ONLY || st == SYNC_LOCAL_NEWER) {
+                    start_job(&g_app, JOB_UPLOAD_ONE, &tk, "Sincronizando (Envio)");
+                } else if (st == SYNC_CLOUD_ONLY || st == SYNC_CLOUD_NEWER) {
+                    start_job(&g_app, JOB_DOWNLOAD_ONE, &tk, "Sincronizando (Download)");
+                } else if (st == SYNC_CONFLICT) {
+                    pthread_mutex_lock(&g_app.mu);
+                    if (!g_app.busy) {
+                        snprintf(g_app.modal, sizeof(g_app.modal), "MESSAGE");
+                        snprintf(g_app.modal_title, sizeof(g_app.modal_title), "Conflito detectado");
+                        snprintf(g_app.modal_msg, sizeof(g_app.modal_msg),
+                                 "As versões local e da nuvem divergem. Abra o jogo na lista e escolha manualmente 'Enviar Save Local' ou 'Baixar Save da Nuvem'.");
+                    }
+                    pthread_mutex_unlock(&g_app.mu);
+                } else {
+                    pthread_mutex_lock(&g_app.mu);
+                    if (!g_app.busy) {
+                        snprintf(g_app.status_bar, sizeof(g_app.status_bar), "Este save já está sincronizado!");
+                    }
+                    pthread_mutex_unlock(&g_app.mu);
+                }
+            }
+        }
+        send_http(fd, 200, "application/json", "{\"ok\":true}", 11);
+        return;
+    }
+
+    send_http(fd, 404, "text/plain", "Not Found", 9);
+}
+
+static void *http_client_thread(void *arg) {
+    int cfd = (int)(intptr_t)arg;
+    handle_client(cfd);
+    close(cfd);
+
+    pthread_mutex_lock(&g_http_cnt_mu);
+    if (g_http_active_clients > 0) g_http_active_clients--;
+    pthread_mutex_unlock(&g_http_cnt_mu);
+    return NULL;
+}
+
+int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    kill_previous_instance();
+    sceKernelSetProcessName(SMS_PROC_NAME);
+    printf("[SMS] Starting SaveMySave daemon v1.2...\n");
+
+    memset(&g_app, 0, sizeof(g_app));
+    pthread_mutex_init(&g_app.mu, NULL);
+    config_load(&g_app.cfg);
+    config_cleanup_tmp();
+
+    g_app.user_count = saves_list_users(g_app.users, SMS_MAX_USERS);
+    g_app.active_user = 0;
+    refresh_local_locked(&g_app);
+    trigger_meta_enrich(&g_app);
+
+    if (config_is_linked(&g_app.cfg)) {
+        if (g_app.cfg.auto_sync_enabled) {
+            g_app.catchup_requested = true;
+            snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                     "Auto-Sync: verificando pendências no Google Drive...");
+        } else {
+            snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                     "Pronto. Verificando dados no Google Drive...");
+        }
+    } else {
+        snprintf(g_app.status_bar, sizeof(g_app.status_bar),
+                 "Selecione 'Conectar Google Drive' no topo para conectar sua conta.");
+    }
+
+    pthread_t ast;
+    pthread_attr_t aattr;
+    pthread_attr_init(&aattr);
+    pthread_attr_setstacksize(&aattr, 512 * 1024);
+    if (pthread_create(&ast, &aattr, auto_sync_thread, &g_app) == 0) {
+        pthread_detach(ast);
+    }
+    pthread_attr_destroy(&aattr);
+
+    if (config_is_linked(&g_app.cfg) && !g_app.cfg.auto_sync_enabled) {
+        start_job(&g_app, JOB_REFRESH_CLOUD, NULL, "Verificando dados na nuvem");
+    }
+
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    if (srv < 0) {
+        perror("socket");
+        return 1;
+    }
+    int opt = 1;
+    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = g_app.cfg.bind_loopback_only ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
+    addr.sin_port = htons(SMS_HTTP_PORT);
+
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind");
+        close(srv);
+        return 1;
+    }
+    if (listen(srv, 16) < 0) {
+        perror("listen");
+        close(srv);
+        return 1;
+    }
+
+    printf("[SMS] SaveMySave listening on port %d (%d users, %d saves, loopback_only=%d)\n",
+           SMS_HTTP_PORT, g_app.user_count, g_app.item_count, g_app.cfg.bind_loopback_only ? 1 : 0);
+    ps5_notify("Save My Saves pronto! Abra o app Save My Saves na aba Mídia.");
+
+    for (;;) {
+        int cfd = accept(srv, NULL, NULL);
+        if (cfd < 0) continue;
+
+        struct timeval tv;
+        tv.tv_sec = 5;
+        tv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        pthread_mutex_lock(&g_http_cnt_mu);
+        bool can_spawn = (g_http_active_clients < SMS_MAX_HTTP_CLIENTS);
+        if (can_spawn) g_http_active_clients++;
+        pthread_mutex_unlock(&g_http_cnt_mu);
+
+        if (can_spawn) {
+            pthread_t cth;
+            pthread_attr_t cattr;
+            pthread_attr_init(&cattr);
+            pthread_attr_setstacksize(&cattr, 128 * 1024);
+            if (pthread_create(&cth, &cattr, http_client_thread, (void *)(intptr_t)cfd) == 0) {
+                pthread_detach(cth);
+                pthread_attr_destroy(&cattr);
+                continue;
+            }
+            pthread_attr_destroy(&cattr);
+            pthread_mutex_lock(&g_http_cnt_mu);
+            if (g_http_active_clients > 0) g_http_active_clients--;
+            pthread_mutex_unlock(&g_http_cnt_mu);
+        }
+
+        /* Fallback synchronous handling if max concurrent clients reached */
+        handle_client(cfd);
+        close(cfd);
+    }
+
+    return 0;
+}
