@@ -1,13 +1,17 @@
 #include "https.h"
 #include "ca_bundle.h"
+#include "config.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -15,14 +19,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
+#include <unistd.h>
 
 #define SMS_MAX_HTTP_RESP_BYTES (4 * 1024 * 1024)
 #define SMS_IO_BUF_BYTES        (128 * 1024)
 #define SMS_CB_THROTTLE_MS      200
+#define SMS_TCP_CONNECT_TIMEOUT 15
+#define SMS_TLS_IO_TIMEOUT_MS   30000ULL
 
 static uint64_t monotonic_ms(void) {
     struct timespec ts;
@@ -67,8 +75,104 @@ static bool g_ca_loaded = false;
 static void init_ca_chain_once(void) {
     mbedtls_x509_crt_init(&g_ca_chain);
     int rc = mbedtls_x509_crt_parse(&g_ca_chain, SMS_CA_BUNDLE_PEM, sizeof(SMS_CA_BUNDLE_PEM));
-    /* mbedtls_x509_crt_parse returns >= 0 (number of failed certs) if at least some parsed */
-    g_ca_loaded = (rc >= 0);
+    /* Ensure at least one valid root certificate was loaded into the chain */
+    g_ca_loaded = (rc == 0) || (rc > 0 && g_ca_chain.raw.len > 0);
+}
+
+static bool is_valid_hostname(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t len = 0;
+    for (const char *p = s; *p; p++, len++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '.' || c == '-')) return false;
+        if (c == '.' && p[1] == '.') return false;
+    }
+    if (len == 0 || len > 253) return false;
+    if (s[0] == '.' || s[0] == '-' || s[len - 1] == '.' || s[len - 1] == '-') return false;
+    return true;
+}
+
+static bool is_valid_http_token(const char *s) {
+    if (!s || !s[0]) return false;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7f) return false;
+    }
+    return true;
+}
+
+static bool is_valid_http_path(const char *s) {
+    if (!s || s[0] != '/') return false;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7f) return false;
+    }
+    return true;
+}
+
+static bool is_safe_header_val(const char *s) {
+    if (!s || !s[0]) return true;
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '\r' || c == '\n' || (c < 0x20 && c != '\t') || c == 0x7f) return false;
+    }
+    return true;
+}
+
+static int tcp_connect_timeout(const char *host, const char *port, int timeout_sec, int *out_fd) {
+    *out_fd = -1;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+        return MBEDTLS_ERR_NET_UNKNOWN_HOST;
+    }
+
+    int last_rc = MBEDTLS_ERR_NET_CONNECT_FAILED;
+    for (struct addrinfo *cur = res; cur; cur = cur->ai_next) {
+        int fd = socket(cur->ai_family, cur->ai_socktype, cur->ai_protocol);
+        if (fd < 0) continue;
+
+        int flags = fcntl(fd, F_GETFL, 0);
+        if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+        int rc = connect(fd, cur->ai_addr, cur->ai_addrlen);
+        if (rc < 0 && errno == EINPROGRESS) {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(fd, &wfds);
+            struct timeval tv;
+            tv.tv_sec = timeout_sec;
+            tv.tv_usec = 0;
+            int sel = select(fd + 1, NULL, &wfds, NULL, &tv);
+            if (sel > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    rc = 0;
+                } else {
+                    last_rc = MBEDTLS_ERR_NET_CONNECT_FAILED;
+                }
+            } else if (sel == 0) {
+                last_rc = MBEDTLS_ERR_SSL_TIMEOUT;
+            }
+        }
+
+        if (rc == 0) {
+            if (flags >= 0) fcntl(fd, F_SETFL, flags);
+            *out_fd = fd;
+            freeaddrinfo(res);
+            return 0;
+        }
+        close(fd);
+    }
+
+    freeaddrinfo(res);
+    return last_rc;
 }
 
 static int ps5_entropy_source(void *data, unsigned char *output, size_t len, size_t *olen) {
@@ -132,11 +236,13 @@ static bool tls_connect(TlsConn *c, const char *host, char *err_buf, size_t err_
         return false;
     }
 
-    rc = mbedtls_net_connect(&c->net, host, "443", MBEDTLS_NET_PROTO_TCP);
-    if (rc != 0) {
-        tls_set_err(err_buf, err_sz, "connect", rc);
+    int sock_fd = -1;
+    rc = tcp_connect_timeout(host, "443", SMS_TCP_CONNECT_TIMEOUT, &sock_fd);
+    if (rc != 0 || sock_fd < 0) {
+        tls_set_err(err_buf, err_sz, "connect", rc != 0 ? rc : MBEDTLS_ERR_NET_CONNECT_FAILED);
         return false;
     }
+    c->net.fd = sock_fd;
     tune_socket_buffers(c->net.fd);
 
     rc = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
@@ -167,9 +273,14 @@ static bool tls_connect(TlsConn *c, const char *host, char *err_buf, size_t err_
     mbedtls_ssl_set_bio(&c->ssl, &c->net, mbedtls_net_send, mbedtls_net_recv,
                         mbedtls_net_recv_timeout);
 
+    uint64_t hs_start = monotonic_ms();
     while ((rc = mbedtls_ssl_handshake(&c->ssl)) != 0) {
         if (rc != MBEDTLS_ERR_SSL_WANT_READ && rc != MBEDTLS_ERR_SSL_WANT_WRITE) {
             tls_set_err(err_buf, err_sz, "tls_handshake", rc);
+            return false;
+        }
+        if (monotonic_ms() - hs_start >= SMS_TLS_IO_TIMEOUT_MS) {
+            tls_set_err(err_buf, err_sz, "tls_handshake", MBEDTLS_ERR_SSL_TIMEOUT);
             return false;
         }
     }
@@ -192,11 +303,17 @@ static void tls_close(TlsConn *c) {
 static bool tls_write_all(TlsConn *c, const void *buf, size_t len, char *err_buf, size_t err_sz) {
     const unsigned char *p = (const unsigned char *)buf;
     size_t sent = 0;
+    uint64_t last_progress = monotonic_ms();
     while (sent < len) {
         int rc = mbedtls_ssl_write(&c->ssl, p + sent, len - sent);
         if (rc > 0) {
             sent += (size_t)rc;
+            last_progress = monotonic_ms();
         } else if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
+            if (monotonic_ms() - last_progress >= SMS_TLS_IO_TIMEOUT_MS) {
+                tls_set_err(err_buf, err_sz, "ssl_write", MBEDTLS_ERR_SSL_TIMEOUT);
+                return false;
+            }
             continue;
         } else {
             tls_set_err(err_buf, err_sz, "ssl_write", rc);
@@ -271,15 +388,23 @@ static char *strcasestr_local(const char *hay, const char *needle) {
 }
 
 static bool header_is_chunked(const char *hdrs) {
-    const char *te = strcasestr_local(hdrs, "Transfer-Encoding:");
-    if (!te) return false;
-    const char *eol = strstr(te, "\r\n");
-    size_t line_len = eol ? (size_t)(eol - te) : strlen(te);
-    char line[256];
-    if (line_len >= sizeof(line)) line_len = sizeof(line) - 1;
-    memcpy(line, te, line_len);
-    line[line_len] = '\0';
-    return strcasestr_local(line, "chunked") != NULL;
+    char val[256];
+    extract_header_value(hdrs, "Transfer-Encoding", val, sizeof(val));
+    return val[0] != '\0' && strcasestr_local(val, "chunked") != NULL;
+}
+
+static bool parse_content_length_header(const char *hdrs, uint64_t *out_len) {
+    char val[64];
+    extract_header_value(hdrs, "Content-Length", val, sizeof(val));
+    if (!val[0] || !isdigit((unsigned char)val[0])) return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(val, &end, 10);
+    if (errno == ERANGE || end == val) return false;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end != '\0') return false;
+    *out_len = (uint64_t)v;
+    return true;
 }
 
 static char *decode_chunked(const char *raw, size_t raw_len, size_t *out_len) {
@@ -399,6 +524,13 @@ bool https_request_with_headers(const char *method,
                                 size_t req_body_len,
                                 HttpResponse *resp,
                                 char *err_buf, size_t err_sz) {
+    if (resp) memset(resp, 0, sizeof(*resp));
+    if (!is_valid_http_token(method) || !is_valid_hostname(host) || !is_valid_http_path(path) ||
+        !is_safe_header_val(auth_bearer) || !is_safe_header_val(content_type)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Parâmetros de requisição HTTPS inválidos.");
+        return false;
+    }
+
     TlsConn *conn = (TlsConn *)calloc(1, sizeof(TlsConn));
     if (!conn) {
         if (err_buf) snprintf(err_buf, err_sz, "Memória insuficiente para conexão TLS.");
@@ -423,7 +555,7 @@ bool https_request_with_headers(const char *method,
     bool ok = buf_appendf(hdr, hdr_cap, &pos,
                           "%s %s HTTP/1.1\r\n"
                           "Host: %s\r\n"
-                          "User-Agent: SaveMySave-PS5/1.2\r\n"
+                          "User-Agent: SaveMySave-PS5/" SMS_VERSION "\r\n"
                           "Accept: application/json\r\n"
                           "Connection: close\r\n",
                           method, path, host);
@@ -493,6 +625,13 @@ bool https_upload_file_slice(const char *method,
                              HttpResponse *resp,
                              ProgressCb cb, void *ud,
                              char *err_buf, size_t err_sz) {
+    if (resp) memset(resp, 0, sizeof(*resp));
+    if (!is_valid_http_token(method) || !is_valid_hostname(host) || !is_valid_http_path(path) ||
+        !is_safe_header_val(auth_bearer) || !is_safe_header_val(content_type)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Parâmetros de upload HTTPS inválidos.");
+        return false;
+    }
+
     FILE *f = fopen(file_path, "rb");
     if (!f) {
         if (err_buf) snprintf(err_buf, err_sz, "Erro ao abrir arquivo para envio.");
@@ -522,7 +661,7 @@ bool https_upload_file_slice(const char *method,
     bool ok = buf_appendf(hdr, sizeof(hdr), &pos,
                           "%s %s HTTP/1.1\r\n"
                           "Host: %s\r\n"
-                          "User-Agent: SaveMySave-PS5/1.2\r\n",
+                          "User-Agent: SaveMySave-PS5/" SMS_VERSION "\r\n",
                           method, path, host);
     if (ok && auth_bearer && auth_bearer[0]) {
         ok = buf_appendf(hdr, sizeof(hdr), &pos, "Authorization: Bearer %s\r\n", auth_bearer);
@@ -604,6 +743,13 @@ bool https_upload_file(const char *method,
                        HttpResponse *resp,
                        ProgressCb cb, void *ud,
                        char *err_buf, size_t err_sz) {
+    if (resp) memset(resp, 0, sizeof(*resp));
+    if (!is_valid_http_token(method) || !is_valid_hostname(host) || !is_valid_http_path(path) ||
+        !is_safe_header_val(auth_bearer) || !is_safe_header_val(content_type)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Parâmetros de upload HTTPS inválidos.");
+        return false;
+    }
+
     struct stat st;
     if (stat(file_path, &st) != 0) {
         if (err_buf) snprintf(err_buf, err_sz, "Arquivo temporário não encontrado para envio.");
@@ -635,7 +781,7 @@ bool https_upload_file(const char *method,
     bool ok = buf_appendf(hdr, sizeof(hdr), &pos,
                           "%s %s HTTP/1.1\r\n"
                           "Host: %s\r\n"
-                          "User-Agent: SaveMySave-PS5/1.1\r\n",
+                          "User-Agent: SaveMySave-PS5/" SMS_VERSION "\r\n",
                           method, path, host);
     if (ok && auth_bearer && auth_bearer[0]) {
         ok = buf_appendf(hdr, sizeof(hdr), &pos, "Authorization: Bearer %s\r\n", auth_bearer);
@@ -718,14 +864,31 @@ static bool chunked_write_bytes(ChunkedFileState *st, const unsigned char *data,
             unsigned char c = data[i++];
             if (c == '\n') {
                 st->line[st->line_len] = '\0';
-                st->chunk_rem = (uint64_t)strtoull(st->line, NULL, 16);
+                char *p = st->line;
+                while (*p == ' ' || *p == '\t') p++;
+                if (!isxdigit((unsigned char)*p)) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Resposta HTTP chunked inválida.");
+                    return false;
+                }
+                errno = 0;
+                char *end = NULL;
+                unsigned long long csz = strtoull(p, &end, 16);
+                if (errno == ERANGE || end == p || (*end != '\0' && *end != ';' && *end != ' ' && *end != '\t')) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Tamanho de chunk HTTP inválido.");
+                    return false;
+                }
+                st->chunk_rem = (uint64_t)csz;
                 st->line_len = 0;
                 if (st->chunk_rem == 0) {
                     st->state = 3;
                 } else {
                     st->state = 1;
                 }
-            } else if (c != '\r' && st->line_len + 1 < sizeof(st->line)) {
+            } else if (c != '\r') {
+                if (st->line_len + 1 >= sizeof(st->line)) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Linha de chunk HTTP excedeu o limite.");
+                    return false;
+                }
                 st->line[st->line_len++] = (char)c;
             }
         } else if (st->state == 1) {
@@ -744,12 +907,16 @@ static bool chunked_write_bytes(ChunkedFileState *st, const unsigned char *data,
             i += take;
             if (st->chunk_rem == 0) {
                 st->state = 2;
-                st->crlf_rem = 2;
+                st->crlf_rem = 0;
             }
         } else if (st->state == 2) {
-            i++;
-            st->crlf_rem--;
-            if (st->crlf_rem <= 0) st->state = 0;
+            unsigned char c = data[i++];
+            if (c == '\n') {
+                st->state = 0;
+            } else if (c != '\r') {
+                if (err_buf) snprintf(err_buf, err_sz, "Delimitador de chunk HTTP inválido.");
+                return false;
+            }
         }
     }
     return true;
@@ -766,6 +933,10 @@ static bool https_download_file_internal(const char *host,
                                          char *err_buf, size_t err_sz) {
     if (out_status) *out_status = 0;
     if (out_location && out_loc_sz > 0) out_location[0] = '\0';
+    if (!is_valid_hostname(host) || !is_valid_http_path(path) || !is_safe_header_val(auth_bearer)) {
+        if (err_buf) snprintf(err_buf, err_sz, "Parâmetros de download HTTPS inválidos.");
+        return false;
+    }
 
     TlsConn *conn = (TlsConn *)calloc(1, sizeof(TlsConn));
     if (!conn) {
@@ -783,7 +954,7 @@ static bool https_download_file_internal(const char *host,
     bool ok = buf_appendf(hdr, sizeof(hdr), &pos,
                           "GET %s HTTP/1.1\r\n"
                           "Host: %s\r\n"
-                          "User-Agent: SaveMySave-PS5/1.1\r\n",
+                          "User-Agent: SaveMySave-PS5/" SMS_VERSION "\r\n",
                           path, host);
     if (ok && auth_bearer && auth_bearer[0]) {
         ok = buf_appendf(hdr, sizeof(hdr), &pos, "Authorization: Bearer %s\r\n", auth_bearer);
@@ -832,13 +1003,8 @@ static bool https_download_file_internal(const char *host,
         extract_header_value(hbuf, "Location", out_location, out_loc_sz);
     }
 
-    bool has_cl = false;
     uint64_t total = 0;
-    const char *cl = strcasestr_local(hbuf, "Content-Length:");
-    if (cl) {
-        has_cl = true;
-        total = (uint64_t)strtoull(cl + 15, NULL, 10);
-    }
+    bool has_cl = parse_content_length_header(hbuf, &total);
     bool is_chunked = header_is_chunked(hbuf);
 
     if (status != 200) {
@@ -939,7 +1105,10 @@ static bool https_download_file_internal(const char *host,
     }
 
     free(buf);
-    fclose(f);
+    if (fclose(f) != 0) {
+        if (ok && err_buf) snprintf(err_buf, err_sz, "Erro ao finalizar gravação do arquivo no disco.");
+        ok = false;
+    }
     tls_close(conn);
     free(conn);
 
@@ -951,6 +1120,9 @@ static bool https_download_file_internal(const char *host,
         ok = false;
     } else if (ok && is_chunked && cstate.state != 3) {
         if (err_buf) snprintf(err_buf, err_sz, "Download interrompido antes do fim da transferência.");
+        ok = false;
+    } else if (ok && !has_cl && !is_chunked && written == 0) {
+        if (err_buf) snprintf(err_buf, err_sz, "Download vazio ou encerrado prematuramente pelo servidor.");
         ok = false;
     }
 
@@ -980,8 +1152,10 @@ static bool split_https_url(const char *url, char *host, size_t host_sz, char *p
     if (hlen == 0 || hlen >= host_sz) return false;
     memcpy(host, h, hlen);
     host[hlen] = '\0';
-    snprintf(path, path_sz, "%s", sl ? sl : "/");
-    return true;
+    if (!is_valid_hostname(host)) return false;
+    int pn = snprintf(path, path_sz, "%s", sl ? sl : "/");
+    if (pn < 0 || (size_t)pn >= path_sz) return false;
+    return is_valid_http_path(path);
 }
 
 bool https_download_url_follow(const char *url,
@@ -1035,6 +1209,7 @@ bool https_download_file(const char *host,
 }
 
 void url_encode(const char *src, char *dst, size_t dst_sz) {
+    if (!dst || dst_sz == 0) return;
     static const char hex[] = "0123456789ABCDEF";
     size_t w = 0;
     for (size_t i = 0; src && src[i] && w + 4 < dst_sz; i++) {
