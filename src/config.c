@@ -2,6 +2,7 @@
 #include "cJSON.h"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -68,7 +69,7 @@ void config_set_defaults(AppConfig *cfg) {
     cfg->bind_loopback_only = true;
     cfg->auto_update_enabled = false;
     cfg->last_notified_version[0] = '\0';
-    snprintf(cfg->language, sizeof(cfg->language), "pt-BR");
+    snprintf(cfg->language, sizeof(cfg->language), "system");
     detect_console_name(cfg->console_name, sizeof(cfg->console_name));
 #ifdef SMS_DEFAULT_CLIENT_ID
     snprintf(cfg->client_id, sizeof(cfg->client_id), "%s", SMS_DEFAULT_CLIENT_ID);
@@ -179,8 +180,10 @@ bool config_load(AppConfig *cfg) {
     copy_json_str(root, "last_notified_version", cfg->last_notified_version,
                   sizeof(cfg->last_notified_version));
     copy_json_str(root, "language", cfg->language, sizeof(cfg->language));
-    if (strcmp(cfg->language, "en-US") != 0 && strcmp(cfg->language, "pt-BR") != 0) {
-        snprintf(cfg->language, sizeof(cfg->language), "pt-BR");
+    if (strcmp(cfg->language, "system") != 0 &&
+        strcmp(cfg->language, "en-US") != 0 &&
+        strcmp(cfg->language, "pt-BR") != 0) {
+        snprintf(cfg->language, sizeof(cfg->language), "system");
     }
 
     cJSON_Delete(root);
@@ -213,7 +216,7 @@ bool config_save(const AppConfig *cfg) {
     cJSON_AddBoolToObject(root, "bind_loopback_only", cfg->bind_loopback_only);
     cJSON_AddBoolToObject(root, "auto_update_enabled", cfg->auto_update_enabled);
     cJSON_AddStringToObject(root, "last_notified_version", cfg->last_notified_version);
-    cJSON_AddStringToObject(root, "language", cfg->language[0] ? cfg->language : "pt-BR");
+    cJSON_AddStringToObject(root, "language", cfg->language[0] ? cfg->language : "system");
 
     char *out = cJSON_Print(root);
     cJSON_Delete(root);
@@ -266,4 +269,37 @@ bool config_has_oauth_client(const AppConfig *cfg) {
 
 bool config_is_linked(const AppConfig *cfg) {
     return config_has_oauth_client(cfg) && cfg->refresh_token[0] != '\0';
+}
+
+const char *config_detect_system_language(void) {
+    typedef int (*SceSystemServiceParamGetIntFn)(int, int *);
+    static SceSystemServiceParamGetIntFn fn = NULL;
+    static bool looked_up = false;
+    if (!looked_up) {
+        fn = (SceSystemServiceParamGetIntFn)dlsym(RTLD_DEFAULT, "sceSystemServiceParamGetInt");
+        looked_up = true;
+    }
+    if (!fn) return NULL;
+    int lang = -1;
+    /* SCE_SYSTEM_SERVICE_PARAM_ID_LANG = 1 */
+    if (fn(1, &lang) != 0) return NULL;
+    /* SCE_SYSTEM_PARAM_LANG_PORTUGUESE_PT = 7, SCE_SYSTEM_PARAM_LANG_PORTUGUESE_BR = 17 */
+    if (lang == 17 || lang == 7) return "pt-BR";
+    /* Fail-safe: any unsupported system language (e.g. Russian, Japanese, Spanish) -> en-US */
+    return "en-US";
+}
+
+const char *config_resolve_language(const AppConfig *cfg, const char *browser_fallback) {
+    if (cfg) {
+        if (strcmp(cfg->language, "pt-BR") == 0) return "pt-BR";
+        if (strcmp(cfg->language, "en-US") == 0) return "en-US";
+    }
+    const char *sys = config_detect_system_language();
+    if (sys) return sys;
+    if (browser_fallback) {
+        if (strcmp(browser_fallback, "pt-BR") == 0) return "pt-BR";
+        if (strcmp(browser_fallback, "en-US") == 0) return "en-US";
+    }
+    /* Ultimate fail-safe: always en-US */
+    return "en-US";
 }

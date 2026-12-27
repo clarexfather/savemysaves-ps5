@@ -260,6 +260,7 @@ typedef struct {
     bool sel_download;
 
     AppConfig cfg;
+    char browser_lang[16]; /* fallback from Accept-Language if PS5 system lang API fails */
     CloudManifest manifest;
     LocalSave locals[SMS_MAX_SAVES];
     int local_count;
@@ -301,8 +302,12 @@ static App g_app;
 static pthread_mutex_t g_http_cnt_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_http_active_clients = 0;
 
+static inline const char *app_resolved_lang_locked(const App *app) {
+    return config_resolve_language(&app->cfg, app->browser_lang);
+}
+
 static inline bool app_is_en_locked(const App *app) {
-    return strcmp(app->cfg.language, "en-US") == 0;
+    return strcmp(app_resolved_lang_locked(app), "en-US") == 0;
 }
 
 static bool app_is_en(App *app) {
@@ -816,7 +821,7 @@ static void *worker_thread(void *arg) {
         UpdateInfo ui;
         bool ok = updater_check(&ui, err, sizeof(err));
         pthread_mutex_lock(&app->mu);
-        bool en = (strcmp(app->cfg.language, "en-US") == 0);
+        bool en = app_is_en_locked(app);
         app->last_update_check_at = (int64_t)time(NULL);
         if (ok) {
             app->update_info = ui;
@@ -853,7 +858,7 @@ static void *worker_thread(void *arg) {
     if (job == JOB_APPLY_UPDATE) {
         pthread_mutex_lock(&app->mu);
         UpdateInfo ui = app->update_info;
-        bool en = (strcmp(app->cfg.language, "en-US") == 0);
+        bool en = app_is_en_locked(app);
         pthread_mutex_unlock(&app->mu);
 
         if (!ui.available || !ui.download_url[0]) {
@@ -873,7 +878,7 @@ static void *worker_thread(void *arg) {
         bool restarted = false;
         bool ok = updater_apply(&ui, &restarted, job_progress, app, err, sizeof(err));
         pthread_mutex_lock(&app->mu);
-        en = (strcmp(app->cfg.language, "en-US") == 0);
+        en = app_is_en_locked(app);
         if (ok) {
             app->update_info.available = false;
             snprintf(app->modal, sizeof(app->modal), "MESSAGE");
@@ -1845,7 +1850,8 @@ static char *build_state_json(App *app) {
     cJSON_AddStringToObject(root, "version", SMS_VERSION);
     cJSON_AddBoolToObject(root, "update_available", app->update_info.available);
     cJSON_AddStringToObject(root, "update_version", app->update_info.latest_version);
-    cJSON_AddStringToObject(root, "language", app->cfg.language[0] ? app->cfg.language : "pt-BR");
+    cJSON_AddStringToObject(root, "language", app->cfg.language[0] ? app->cfg.language : "system");
+    cJSON_AddStringToObject(root, "resolved_language", app_resolved_lang_locked(app));
     cJSON_AddStringToObject(root, "console_name", app->cfg.console_name);
     cJSON_AddNumberToObject(root, "last_sync_at", (double)app->cfg.last_sync_at);
     cJSON_AddNumberToObject(root, "meta_ver", app->meta_ver);
@@ -2132,6 +2138,17 @@ static void handle_client(int fd) {
     size_t hdr_len = (size_t)(hdr_end - req);
     char host_hdr[128] = {0};
     extract_req_header(req, hdr_len, "Host", host_hdr, sizeof(host_hdr));
+    char accept_lang[128] = {0};
+    if (extract_req_header(req, hdr_len, "Accept-Language", accept_lang, sizeof(accept_lang))) {
+        const char *p = accept_lang;
+        while (*p == ' ' || *p == '\t') p++;
+        bool is_pt = ((p[0] == 'p' || p[0] == 'P') && (p[1] == 't' || p[1] == 'T') &&
+                      (p[2] == '\0' || p[2] == '-' || p[2] == '_' || p[2] == ',' || p[2] == ';' || p[2] == ' '));
+        const char *mapped = is_pt ? "pt-BR" : "en-US";
+        pthread_mutex_lock(&g_app.mu);
+        snprintf(g_app.browser_lang, sizeof(g_app.browser_lang), "%s", mapped);
+        pthread_mutex_unlock(&g_app.mu);
+    }
     pthread_mutex_lock(&g_app.mu);
     bool loopback_only = g_app.cfg.bind_loopback_only;
     pthread_mutex_unlock(&g_app.mu);
@@ -2372,13 +2389,21 @@ static void handle_client(int fd) {
         if (j) {
             const cJSON *lg = cJSON_GetObjectItemCaseSensitive(j, "language");
             if (cJSON_IsString(lg) && lg->valuestring &&
-                (strcmp(lg->valuestring, "pt-BR") == 0 || strcmp(lg->valuestring, "en-US") == 0)) {
+                (strcmp(lg->valuestring, "system") == 0 ||
+                 strcmp(lg->valuestring, "pt-BR") == 0 ||
+                 strcmp(lg->valuestring, "en-US") == 0)) {
                 pthread_mutex_lock(&g_app.mu);
                 snprintf(g_app.cfg.language, sizeof(g_app.cfg.language), "%s", lg->valuestring);
-                snprintf(g_app.status_bar, sizeof(g_app.status_bar),
-                         strcmp(g_app.cfg.language, "en-US") == 0
-                             ? "Language switched to English (US)."
-                             : "Idioma alterado para Português (BR).");
+                bool en = app_is_en_locked(&g_app);
+                if (strcmp(g_app.cfg.language, "system") == 0) {
+                    snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
+                             en ? "Language set to System (English - US)."
+                                : "Idioma definido para Sistema (Português - BR).");
+                } else {
+                    snprintf(g_app.status_bar, sizeof(g_app.status_bar), "%s",
+                             en ? "Language switched to English (US)."
+                                : "Idioma alterado para Português (BR).");
+                }
                 saved = true;
                 pthread_mutex_unlock(&g_app.mu);
             }

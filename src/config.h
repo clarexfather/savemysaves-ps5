@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define SMS_VERSION     "1.2.8"
+#define SMS_VERSION     "1.2.9"
 #define SMS_DATA_DIR    "/data/savemysave"
 #define SMS_BACKUP_DIR  "/data/savemysave/backups"
 #define SMS_TMP_DIR     "/data/savemysave/tmp"
@@ -27,7 +27,7 @@ typedef struct {
     bool bind_loopback_only;
     bool auto_update_enabled;
     char last_notified_version[32];
-    char language[16];               /* "pt-BR" or "en-US" */
+    char language[16];               /* "system", "pt-BR", or "en-US" */
 } AppConfig;
 
 void config_init_dirs(void);
@@ -37,5 +37,7 @@ bool config_load(AppConfig *cfg);
 bool config_save(const AppConfig *cfg);
 bool config_has_oauth_client(const AppConfig *cfg);
 bool config_is_linked(const AppConfig *cfg);
+const char *config_detect_system_language(void);
+const char *config_resolve_language(const AppConfig *cfg, const char *browser_fallback);
 
 #endif

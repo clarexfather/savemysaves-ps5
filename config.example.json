@@ -1,7 +1,7 @@
 {
   "client_id": "YOUR_CLIENT_ID.apps.googleusercontent.com",
   "client_secret": "YOUR_CLIENT_SECRET",
-  "language": "pt-BR",
+  "language": "system",
   "auto_backup_before_restore": true,
   "auto_sync_enabled": true,
   "auto_sync_delay_sec": 20,
