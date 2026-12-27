@@ -33,7 +33,7 @@ int sync_merge(const LocalSave *locals, int local_count,
                const CloudManifest *manifest,
                SyncItem *out, int max_items);
 
-const char *sync_state_label(SyncState st);
+SyncState sync_evaluate_state(const char *uid, const SyncItem *item);
 
 bool sync_upload_item(AppConfig *cfg, const char *uid, const char *folder_name,
                       CloudManifest *manifest, SyncItem *item, ProgressCb cb, void *ud,
@@ -48,5 +48,10 @@ bool sync_upload_item_ex(AppConfig *cfg, const char *uid, const char *folder_nam
 bool sync_download_item(AppConfig *cfg, const char *uid, SyncItem *item,
                         ProgressCb cb, void *ud,
                         char *err_buf, size_t err_sz);
+
+bool sync_download_item_ex(AppConfig *cfg, const char *uid, SyncItem *item,
+                           AbortCheckCb abort_cb, void *abort_ud,
+                           ProgressCb cb, void *ud,
+                           char *err_buf, size_t err_sz);
 
 #endif
