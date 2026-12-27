@@ -1,13 +1,32 @@
 #include "meta_cache.h"
 #include "https.h"
+#include "saves.h"
 
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
-#define SMS_MAX_ICON_BYTES (2 * 1024 * 1024)
+#define SMS_MAX_ICON_BYTES   (2 * 1024 * 1024)
+#define SMS_MISS_TTL_SECONDS (7 * 86400)
+
+static bool is_valid_image_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    unsigned char hdr[12] = {0};
+    size_t n = fread(hdr, 1, sizeof(hdr), f);
+    fclose(f);
+    if (n < 4) return false;
+    /* PNG: 89 50 4E 47 */
+    if (hdr[0] == 0x89 && hdr[1] == 0x50 && hdr[2] == 0x4E && hdr[3] == 0x47) return true;
+    /* JPEG: FF D8 FF */
+    if (hdr[0] == 0xFF && hdr[1] == 0xD8 && hdr[2] == 0xFF) return true;
+    /* WebP: RIFF....WEBP */
+    if (n >= 12 && memcmp(hdr, "RIFF", 4) == 0 && memcmp(hdr + 8, "WEBP", 4) == 0) return true;
+    return false;
+}
 
 static void html_decode(const char *src, char *dst, size_t dst_sz) {
     size_t w = 0;
@@ -32,6 +51,7 @@ static void html_decode(const char *src, char *dst, size_t dst_sz) {
 }
 
 bool meta_cache_read_title(const char *title_id, char *out, size_t out_sz) {
+    if (!out || out_sz == 0 || !saves_is_valid_title_id(title_id)) return false;
     char path[256];
     snprintf(path, sizeof(path), "%s/%s.txt", SMS_CACHE_DIR, title_id);
     FILE *f = fopen(path, "rb");
@@ -46,6 +66,7 @@ bool meta_cache_read_title(const char *title_id, char *out, size_t out_sz) {
 }
 
 bool meta_cache_has_icon(const char *title_id) {
+    if (!saves_is_valid_title_id(title_id)) return false;
     char path[256];
     snprintf(path, sizeof(path), "%s/%s.img", SMS_CACHE_DIR, title_id);
     struct stat st;
@@ -94,13 +115,18 @@ static bool is_allowed_icon_host(const char *host) {
 }
 
 bool meta_cache_fetch_online(const char *title_id, bool is_ps5, char *out_title, size_t out_sz) {
+    if (!saves_is_valid_title_id(title_id)) return false;
     mkdir(SMS_CACHE_DIR, 0700);
 
     char miss_path[256];
     snprintf(miss_path, sizeof(miss_path), "%s/%s.miss", SMS_CACHE_DIR, title_id);
     struct stat mst;
     if (stat(miss_path, &mst) == 0) {
-        return false;
+        time_t now = time(NULL);
+        if (now >= mst.st_mtime && (now - mst.st_mtime) < SMS_MISS_TTL_SECONDS) {
+            return false;
+        }
+        remove(miss_path);
     }
 
     const char *host = is_ps5 ? "prosperopatches.com" : "orbispatches.com";
@@ -138,12 +164,18 @@ bool meta_cache_fetch_online(const char *title_id, bool is_ps5, char *out_title,
         }
         if (clean[0] != '\0' && strcmp(clean, "PROSPEROPatches") != 0 &&
             strcmp(clean, "ORBISPatches") != 0) {
-            char tpath[256];
+            char tpath[256], ttmp[272];
             snprintf(tpath, sizeof(tpath), "%s/%s.txt", SMS_CACHE_DIR, title_id);
-            FILE *tf = fopen(tpath, "wb");
+            snprintf(ttmp,  sizeof(ttmp),  "%s/%s.txt.tmp", SMS_CACHE_DIR, title_id);
+            FILE *tf = fopen(ttmp, "wb");
             if (tf) {
-                fwrite(clean, 1, strlen(clean), tf);
-                fclose(tf);
+                size_t clen = strlen(clean);
+                bool wok = (fwrite(clean, 1, clen, tf) == clen);
+                if (fclose(tf) == 0 && wok) {
+                    rename(ttmp, tpath);
+                } else {
+                    remove(ttmp);
+                }
             }
             if (out_title && out_sz > 0) {
                 snprintf(out_title, out_sz, "%s", clean);
@@ -159,14 +191,20 @@ bool meta_cache_fetch_online(const char *title_id, bool is_ps5, char *out_title,
             char ihost[128], ipath[384];
             if (parse_https_url(img_url, ihost, sizeof(ihost), ipath, sizeof(ipath)) &&
                 is_allowed_icon_host(ihost)) {
-                char ip_dst[256];
+                char ip_dst[256], ip_tmp[272];
                 snprintf(ip_dst, sizeof(ip_dst), "%s/%s.img", SMS_CACHE_DIR, title_id);
+                snprintf(ip_tmp, sizeof(ip_tmp), "%s/%s.img.tmp", SMS_CACHE_DIR, title_id);
                 int st = 0;
-                if (https_download_file_limited(ihost, ipath, NULL, ip_dst, SMS_MAX_ICON_BYTES,
-                                                &st, NULL, NULL, err, sizeof(err)) && st == 200) {
-                    updated = true;
+                if (https_download_file_limited(ihost, ipath, NULL, ip_tmp, SMS_MAX_ICON_BYTES,
+                                                &st, NULL, NULL, err, sizeof(err)) &&
+                    st == 200 && is_valid_image_file(ip_tmp)) {
+                    if (rename(ip_tmp, ip_dst) == 0) {
+                        updated = true;
+                    } else {
+                        remove(ip_tmp);
+                    }
                 } else {
-                    remove(ip_dst);
+                    remove(ip_tmp);
                 }
             }
         }
