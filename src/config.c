@@ -2,6 +2,7 @@
 #include "cJSON.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,8 +18,10 @@ static pthread_mutex_t g_cfg_save_mu = PTHREAD_MUTEX_INITIALIZER;
 static void detect_console_name(char *out, size_t out_sz) {
     char model[32] = {0};
     char serial[32] = {0};
-    sceKernelGetHwModelName(model);
-    sceKernelGetHwSerialNumber(serial);
+    if (sceKernelGetHwModelName(model) != 0) model[0] = '\0';
+    if (sceKernelGetHwSerialNumber(serial) != 0) serial[0] = '\0';
+    model[sizeof(model) - 1] = '\0';
+    serial[sizeof(serial) - 1] = '\0';
     size_t slen = strlen(serial);
     if (model[0] && slen >= 4) {
         snprintf(out, out_sz, "%s-%s", model, serial + slen - 4);
@@ -62,7 +65,7 @@ void config_set_defaults(AppConfig *cfg) {
     cfg->auto_sync_delay_sec = 20;
     cfg->auto_sync_interval_sec = 900;
     cfg->auto_sync_ingame_max_mb = 512;
-    cfg->bind_loopback_only = false;
+    cfg->bind_loopback_only = true;
     cfg->auto_update_enabled = false;
     cfg->last_notified_version[0] = '\0';
     snprintf(cfg->language, sizeof(cfg->language), "pt-BR");
@@ -222,20 +225,29 @@ bool config_save(const AppConfig *cfg) {
     char tmp_path[256];
     snprintf(tmp_path, sizeof(tmp_path), "%s.%ld.tmp", SMS_CONFIG_PATH, (long)getpid());
 
-    FILE *f = fopen(tmp_path, "wb");
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) {
+        free(out);
+        pthread_mutex_unlock(&g_cfg_save_mu);
+        return false;
+    }
+    fchmod(fd, 0600);
+    FILE *f = fdopen(fd, "wb");
     if (!f) {
+        close(fd);
+        remove(tmp_path);
         free(out);
         pthread_mutex_unlock(&g_cfg_save_mu);
         return false;
     }
     size_t len = strlen(out);
     bool ok = (fwrite(out, 1, len, f) == len);
-    if (ok) fflush(f);
-    fclose(f);
+    if (ok && fflush(f) != 0) ok = false;
+    if (ok && fsync(fileno(f)) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
     free(out);
 
     if (ok) {
-        chmod(tmp_path, 0600);
         if (rename(tmp_path, SMS_CONFIG_PATH) != 0) {
             remove(tmp_path);
             ok = false;
