@@ -1,5 +1,12 @@
 {
   "client_id": "YOUR_CLIENT_ID.apps.googleusercontent.com",
   "client_secret": "YOUR_CLIENT_SECRET",
-  "auto_backup_before_restore": true
+  "language": "pt-BR",
+  "auto_backup_before_restore": true,
+  "auto_sync_enabled": true,
+  "auto_sync_delay_sec": 20,
+  "auto_sync_interval_sec": 900,
+  "auto_sync_ingame_max_mb": 512,
+  "auto_update_enabled": false,
+  "bind_loopback_only": true
 }

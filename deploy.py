@@ -2,13 +2,29 @@ import ftplib
 import io
 import json
 import os
+import re
 import socket
 import sys
 import time
 import urllib.request
 
-HOST = sys.argv[1] if len(sys.argv) > 1 else "192.168.0.132"
 BASE = os.path.dirname(os.path.abspath(__file__))
+
+HOST = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("PS5_HOST", "").strip()
+if not HOST:
+    print("Usage: python deploy.py <PS5_IP>  (or set PS5_HOST env var)")
+    sys.exit(1)
+
+def read_app_version():
+    cfg_h = os.path.join(BASE, "src", "config.h")
+    try:
+        with open(cfg_h, "r", encoding="utf-8") as fp:
+            m = re.search(r'#define\s+SMS_VERSION\s+"([^"]+)"', fp.read())
+            if m:
+                return "v" + m.group(1)
+    except OSError:
+        pass
+    return "v1.2.7"
 
 PARAM_JSON = {
     "titleId": "SMSV00001",
@@ -67,12 +83,12 @@ def ftp_upload():
     meta = {
         "filename": ELF_NAME,
         "name": "Save My Saves",
-        "version": "v1.2",
+        "version": read_app_version(),
         "category": "Files & Saves",
         "description": "Sync PS5 & PS4 saves with Google Drive",
         "origin_detail": "local:save-my-saves",
         "schema": 2,
-        "installed_at": time.strftime("%Y-%m-%dT%H%M%S-0300"),
+        "installed_at": time.strftime("%Y-%m-%dT%H%M%S%z"),
         "kind": "local",
         "origin": "ftp"
     }
@@ -88,12 +104,12 @@ def ftp_upload():
         if "local/savemysave" in txt:
             new_txt = txt.replace("local/savemysave", "local/save-my-saves")
             f.storbinary("STOR /data/pldmgr/autoload.txt", io.BytesIO(new_txt.encode("utf-8")))
-            print("[OK] autoload.txt atualizado para local/save-my-saves")
+            print("[OK] autoload.txt updated to local/save-my-saves")
     except Exception:
         pass
 
     f.quit()
-    print("[OK] FTP deploy concluido")
+    print("[OK] FTP deploy completed")
 
 def send_elf(path, wait=3.0):
     with open(path, "rb") as fp:
@@ -116,8 +132,10 @@ def send_elf(path, wait=3.0):
 
 if __name__ == "__main__":
     ftp_upload()
-    print("[INSTALL TILE]", send_elf(os.path.join(BASE, "install-tile.elf"), 4.0).strip())
     print("[START DAEMON]", send_elf(os.path.join(BASE, ELF_NAME), 2.5).strip())
     time.sleep(0.5)
-    resp = urllib.request.urlopen(f"http://{HOST}:8089/api/state", timeout=5).read().decode("utf-8", "replace")
-    print("[API STATE]", resp)
+    try:
+        resp = urllib.request.urlopen(f"http://{HOST}:8089/api/state", timeout=5).read().decode("utf-8", "replace")
+        print("[API STATE]", resp)
+    except Exception as e:
+        print(f"[INFO] Could not query LAN /api/state (expected if bind_loopback_only=true): {e}")

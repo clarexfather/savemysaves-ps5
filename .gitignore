@@ -5,4 +5,7 @@ build/
 config.json
 oauth.env
 SDD.md
+RELASE_SDD.md
 .DS_Store
+__pycache__/
+*.py[cod]
