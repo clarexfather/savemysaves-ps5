@@ -10,7 +10,7 @@ A native homebrew app for **jailbroken PS5** that replaces PS Plus Cloud Saves, 
 
 ![Main Save List](assets/screenshots/main-ui.png)
 
-| Per-Game Sync & Restore | Google Drive & Auto-Sync Menu |
+| Per-Game Sync & Restore | Google Drive Account Menu |
 | :---: | :---: |
 | ![Game Sync Actions](assets/screenshots/game-detail.png) | ![Google Drive Account Menu](assets/screenshots/drive-menu.png) |
 
@@ -19,9 +19,10 @@ A native homebrew app for **jailbroken PS5** that replaces PS Plus Cloud Saves, 
 ## Features
 
 - **100% Autonomous on PS5:** ZIP packaging, SHA-256 integrity verification, Google OAuth Device Flow, and HTTPS transfers (TLS 1.2/1.3 via `mbedTLS` with an embedded CA root bundle) run natively on the console.
-- **Sony DNS-Block Friendly:** Communicates only with `oauth2.googleapis.com`, `www.googleapis.com`, and `prosperopatches.com` / `orbispatches.com` (for game titles and cover art).
-- **Native 10-Foot TV UI:** Installed on the PS5 **Media** tab (`SMSV00001`), fully controllable with **DualSense** (`D-Pad` / `Stick`, `✕`, `○`, `L1`/`R1`), and also accessible from any browser on your LAN (`http://<PS5_IP>:8089/`).
-- **Bilingual UI (`en-US` & `pt-BR`):** Switch languages directly inside the Google Drive menu without restarting the daemon.
+- **Sony DNS-Block Friendly:** Communicates only with `oauth2.googleapis.com`, `www.googleapis.com`, `prosperopatches.com` / `orbispatches.com` (for game titles and cover art), and `raw.githubusercontent.com` / `api.github.com` / `github.com` / `objects.githubusercontent.com` (for optional self-updates).
+- **Native 10-Foot TV UI:** Installed on the PS5 **Media** tab (`SMSV00001`), fully controllable with **DualSense** (`D-Pad` / `Stick`, `✕`, `○`, `L1`/`R1`), and optionally accessible from any mobile/desktop browser on your LAN (`http://<PS5_IP>:8089/` when `bind_loopback_only` is set to `false`).
+- **Bilingual UI (`en-US` & `pt-BR`):** Switch languages directly from the top-bar flag button without restarting the daemon.
+- **Built-in Self-Updater & Optional Auto-Update:** Check for new releases directly from the footer, verify mandatory `SHA-256` integrity on the staged binary before atomic swap, and reload live via the local ELF Loader (`127.0.0.1:9021`).
 - **Safe, Mount-Aware Auto-Sync (Local → Cloud Only):**
   - **One-way protection:** Automatic sync **never** overwrites local saves. Cloud restores (`Cloud Only`, `Cloud Newer`, `Conflict`) always require explicit user confirmation.
   - **Boot Catch-Up (Payload Manager):** On daemon startup, scans all profiles against Google Drive and uploads pending saves (handles direct shutdowns, power loss, and kernel panics).
@@ -85,12 +86,12 @@ My Drive/
 2. Copy `oauth.env.example` to `oauth.env` and fill in `SAVEMYSAVE_CLIENT_ID` and `SAVEMYSAVE_CLIENT_SECRET`.
 
 ### 2. Build via Docker
-Build the toolchain image once (requires `ps5-dev:latest` with `ps5-payload-sdk`):
+Build the reproducible toolchain image once (`ubuntu:24.04` + `ps5-payload-sdk v0.50` + `mbedTLS v3.6.2`):
 ```bash
 docker build -t savemysave-dev:latest .
 ```
 
-Compile `Save-My-Saves.elf` and `install-tile.elf`:
+Compile `Save-My-Saves.elf` (bash / PowerShell; on Windows `cmd.exe`, replace `${PWD}` with `%cd%`):
 ```bash
 docker run --rm -v "${PWD}:/work" savemysave-dev:latest make clean all
 ```
@@ -113,7 +114,28 @@ python deploy.py <PS5_IP>
 | `auto_sync_interval_sec` | `900` | Periodic in-game sync interval in seconds (default: 15 minutes). |
 | `auto_sync_ingame_max_mb` | `512` | Max save size (MB) eligible for in-game periodic sync (`0` = unlimited). |
 | `auto_backup_before_restore` | `true` | Creates a local backup `.zip` before overwriting a save on restore. |
-| `bind_loopback_only` | `false` | Set to `true` to restrict the WebUI to `127.0.0.1` only (disables LAN access). |
+| `auto_update_enabled` | `false` | Enables automatic background self-updates when a new verified release is published. |
+| `bind_loopback_only` | `true` | Restricts the WebUI to `127.0.0.1` by default for security. Set to `false` to enable LAN access (`http://<PS5_IP>:8089/`). |
+| `console_name` | *(auto)* | Identifier recorded in `manifest.json` for multi-console conflict detection (auto-detected from PS5 model + serial suffix). |
+
+---
+
+## Credits
+
+Save My Saves would not be possible without the PS5 homebrew community and the open-source projects it builds upon:
+
+- **[PS5 Payload SDK](https://github.com/ps5-payload-dev/sdk)** (by John Törnblom & contributors) — native PS5 payload toolchain and libraries.
+- **[PS5 Payload Manager (`pldmgr`)](https://github.com/itsPLK/ps5-payload-manager)** (by `itsPLK`) — payload catalog (`payloads_v2.json`), autoload, and update ecosystem.
+- **[PROSPEROPatches](https://prosperopatches.com/)** & **[ORBISPatches](https://orbispatches.com/)** — game title and cover art lookup.
+- **Third-Party Libraries:** [Mbed TLS](https://github.com/Mbed-TLS/mbedtls), [cJSON](https://github.com/DaveGamble/cJSON), [miniz](https://github.com/richgel999/miniz), [qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator), and [Mozilla Root CA Certificates](https://wiki.mozilla.org/CA/Included_Certificates).
+
+See [THIRD_PARTY.md](THIRD_PARTY.md) for full attributions and license details.
+
+---
+
+## License
+
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [LICENSE](LICENSE) file for details.
 
 ---
 
