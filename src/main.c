@@ -5,10 +5,12 @@
 #include "saves.h"
 #include "sync.h"
 #include "qrcode_js.h"
+#include "icon0_png.h"
 #include "webui.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -42,6 +44,55 @@ typedef struct {
 
 int sceKernelSetProcessName(const char *);
 int sceKernelGetAppInfo(pid_t pid, SmsAppInfo *info);
+int sceAppInstUtilInitialize(void);
+
+static void ensure_media_tile_installed(void) {
+    const char *param_path = "/user/app/SMSV00001/sce_sys/param.json";
+    const char *icon_path  = "/user/app/SMSV00001/sce_sys/icon0.png";
+    struct stat st_p, st_i;
+    if (stat(param_path, &st_p) == 0 && st_p.st_size > 0 &&
+        stat(icon_path, &st_i) == 0 && st_i.st_size > 0) {
+        return;
+    }
+
+    mkdir("/user/app", 0755);
+    mkdir("/user/app/SMSV00001", 0755);
+    mkdir("/user/app/SMSV00001/sce_sys", 0755);
+
+    static const char k_param_json[] =
+        "{\n"
+        "    \"titleId\": \"SMSV00001\",\n"
+        "    \"applicationCategoryType\": 65536,\n"
+        "    \"deeplinkUri\": \"http://127.0.0.1:8089/\",\n"
+        "    \"localizedParameters\": {\n"
+        "        \"defaultLanguage\": \"en-US\",\n"
+        "        \"en-US\": {\n"
+        "            \"titleName\": \"Save My Saves\"\n"
+        "        }\n"
+        "    }\n"
+        "}\n";
+
+    FILE *fp = fopen(param_path, "wb");
+    if (!fp) {
+        printf("[SMS] Failed to write %s (errno=%d)\n", param_path, errno);
+        return;
+    }
+    fwrite(k_param_json, 1, sizeof(k_param_json) - 1, fp);
+    fclose(fp);
+
+    fp = fopen(icon_path, "wb");
+    if (!fp) {
+        printf("[SMS] Failed to write %s (errno=%d)\n", icon_path, errno);
+        return;
+    }
+    fwrite(g_icon0_png, 1, g_icon0_png_len, fp);
+    fclose(fp);
+
+    int init_rc = sceAppInstUtilInitialize();
+    int (*fn_all)(void *) = (int (*)(void *))dlsym(RTLD_DEFAULT, "sceAppInstUtilAppInstallAll");
+    int inst_rc = fn_all ? fn_all(0) : -1;
+    printf("[SMS] Auto-installed Media tile SMSV00001 (init=0x%x, install=0x%x)\n", init_rc, inst_rc);
+}
 
 static bool is_title_running(const char *title_id) {
     if (!title_id || !title_id[0]) return false;
@@ -1891,6 +1942,7 @@ int main(void) {
     pthread_mutex_init(&g_app.mu, NULL);
     config_load(&g_app.cfg);
     config_cleanup_tmp();
+    ensure_media_tile_installed();
 
     g_app.user_count = saves_list_users(g_app.users, SMS_MAX_USERS);
     g_app.active_user = 0;

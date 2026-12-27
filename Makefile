@@ -39,7 +39,8 @@ endif
 
 LDFLAGS := -L/user/homebrew/lib
 
-LDADD := -lmbedtls -lmbedx509 -lmbedcrypto -leverest -lp256m -lkernel_sys -lpthread
+LDADD := -lmbedtls -lmbedx509 -lmbedcrypto -leverest -lp256m -lkernel_sys -lpthread \
+         -lSceIpmi -lSceAppInstUtil -lSceUserService -lSceSystemService
 
 all: $(ELF) $(INSTALL_ELF)
 
@@ -51,7 +52,7 @@ $(INSTALL_ELF): src/install_tile.c
 
 $(OBJS): src/config.h src/saves.h src/gdrive.h src/sync.h src/https.h src/meta_cache.h
 src/https.o: src/https.c src/ca_bundle.h
-src/main.o: src/main.c src/webui.h src/qrcode_js.h
+src/main.o: src/main.c src/webui.h src/qrcode_js.h src/icon0_png.h
 
 %.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<

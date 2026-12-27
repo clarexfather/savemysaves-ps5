@@ -24,10 +24,29 @@ A native homebrew app for **jailbroken PS5** that replaces PS Plus Cloud Saves, 
 
 ---
 
+## Installation (Quick Start)
+
+`Save-My-Saves.elf` is **self-installing** — on first run, it automatically creates the **Save My Saves** shortcut on the PS5 **Media** tab (`SMSV00001`).
+
+### Option 1: Payload Manager (Recommended)
+1. In **Payload Manager**, add this repository URL:
+   ```text
+   https://raw.githubusercontent.com/clarexfather/savemysaves-ps5/main/pldmgr/payloads_v2.json
+   ```
+2. Install **Save My Saves**, enable **Autoload** (so Auto-Sync runs on every boot), and launch it.
+3. Open **Save My Saves** on the PS5 **Media** tab and scan the QR Code to link your Google Drive.
+
+### Option 2: Direct ELF Loader
+1. Download `Save-My-Saves.elf` from the [Releases](https://github.com/clarexfather/savemysaves-ps5/releases/latest) page.
+2. Send `Save-My-Saves.elf` to your PS5 ELF Loader (port `9021`).
+3. Open **Save My Saves** on the PS5 **Media** tab and link your Google Drive.
+
+---
+
 ## Architecture
 
-- **Native Daemon (`savemysave-ps5.elf`):** Built with `ps5-payload-sdk` + static `mbedTLS`, serving the embedded WebUI on port `8089` and running the background Auto-Sync watcher.
-- **Media Tab Tile (`SMSV00001`):** Registered via `install-tile.elf` (`sceAppInstUtilAppInstallAll`), launching `http://127.0.0.1:8089/` inside `SceNKWebProcess`.
+- **Native Daemon (`Save-My-Saves.elf`):** Built with `ps5-payload-sdk` + static `mbedTLS`, serving the embedded WebUI on port `8089`, auto-installing the Media tile (`SMSV00001`), and running the background Auto-Sync watcher.
+- **Media Tab Tile (`SMSV00001`):** Automatically registered on first launch via `sceAppInstUtilAppInstallAll`, launching `http://127.0.0.1:8089/` inside `SceNKWebProcess`.
 
 ### Google Drive Structure
 ```text
@@ -40,7 +59,7 @@ My Drive/
 ```
 
 ### Local PS5 Paths
-- `/data/pldmgr/payloads/local/savemysave/savemysave-ps5.elf` — daemon binary (Payload Manager autoload)
+- `/data/pldmgr/payloads/local/save-my-saves/Save-My-Saves.elf` — daemon binary (Payload Manager autoload)
 - `/user/app/SMSV00001/sce_sys/{param.json, icon0.png}` — Media tab shortcut
 - `/data/savemysave/config.json` — OAuth tokens and settings
 - `/data/savemysave/backups/` — automatic pre-restore local `.zip` backups
@@ -60,7 +79,7 @@ Build the toolchain image once (requires `ps5-dev:latest` with `ps5-payload-sdk`
 docker build -t savemysave-dev:latest .
 ```
 
-Compile `savemysave-ps5.elf` and `install-tile.elf`:
+Compile `Save-My-Saves.elf` and `install-tile.elf`:
 ```bash
 docker run --rm -v "${PWD}:/work" savemysave-dev:latest make clean all
 ```
@@ -84,8 +103,3 @@ python deploy.py <PS5_IP>
 | `auto_sync_ingame_max_mb` | `512` | Max save size (MB) eligible for in-game periodic sync (`0` = unlimited). |
 | `auto_backup_before_restore` | `true` | Creates a local backup `.zip` before overwriting a save on restore. |
 | `bind_loopback_only` | `false` | Set to `true` to restrict the WebUI to `127.0.0.1` only (disables LAN access). |
-
----
-
-## Technical Design
-See [SDD.md](SDD.md) for architecture details, security hardening tracker, and roadmap.
