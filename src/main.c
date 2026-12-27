@@ -923,6 +923,59 @@ static int find_or_add_watch(WatchEntry *watch, int *wcount, const char *uid,
     return idx;
 }
 
+typedef struct {
+    App *app;
+    char title_name[128];
+    uint64_t start_ms;
+    uint64_t last_ms;
+    uint64_t last_done;
+} AutoSyncProgressCtx;
+
+static uint64_t autosync_now_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void autosync_progress_cb(const char *stage, uint64_t done, uint64_t total, void *ud) {
+    AutoSyncProgressCtx *ctx = (AutoSyncProgressCtx *)ud;
+    if (!ctx || !ctx->app) return;
+    uint64_t now = autosync_now_ms();
+    if (ctx->start_ms == 0 || done < ctx->last_done) {
+        ctx->start_ms = now;
+        ctx->last_done = 0;
+    }
+    if (now - ctx->last_ms < 400 && (total == 0 || done < total)) return;
+    ctx->last_ms = now;
+    ctx->last_done = done;
+
+    double elapsed_s = (now > ctx->start_ms) ? (double)(now - ctx->start_ms) / 1000.0 : 0.001;
+    double mb_done = (double)done / (1024.0 * 1024.0);
+    double mb_total = (double)total / (1024.0 * 1024.0);
+    double speed_mbs = (elapsed_s > 0.2) ? (mb_done / elapsed_s) : 0.0;
+
+    pthread_mutex_lock(&ctx->app->mu);
+    snprintf(ctx->app->progress_stage, sizeof(ctx->app->progress_stage), "%s", stage ? stage : "");
+    ctx->app->progress_done = done;
+    ctx->app->progress_total = total;
+    if (total > 0) {
+        int pct = (int)((done * 100ULL) / total);
+        if (speed_mbs > 0.01) {
+            snprintf(ctx->app->status_bar, sizeof(ctx->app->status_bar),
+                     "Auto-Sync: %s\n%s %d%% (%.1f/%.1f MB @ %.2f MB/s)",
+                     ctx->title_name, stage ? stage : "", pct, mb_done, mb_total, speed_mbs);
+        } else {
+            snprintf(ctx->app->status_bar, sizeof(ctx->app->status_bar),
+                     "Auto-Sync: %s\n%s %d%% (%.1f/%.1f MB)",
+                     ctx->title_name, stage ? stage : "", pct, mb_done, mb_total);
+        }
+    } else {
+        snprintf(ctx->app->status_bar, sizeof(ctx->app->status_bar),
+                 "Auto-Sync: %s\n%s", ctx->title_name, stage ? stage : "");
+    }
+    pthread_mutex_unlock(&ctx->app->mu);
+}
+
 static void *auto_sync_thread(void *arg) {
     App *app = (App *)arg;
     WatchEntry *watch = (WatchEntry *)calloc(512, sizeof(WatchEntry));
@@ -1060,9 +1113,15 @@ static void *auto_sync_thread(void *arg) {
                     guard.is_ps5 = it->is_ps5;
                     guard.require_game_closed = !running;
 
+                    AutoSyncProgressCtx apctx;
+                    memset(&apctx, 0, sizeof(apctx));
+                    apctx.app = app;
+                    snprintf(apctx.title_name, sizeof(apctx.title_name), "%s", it->title_name);
+
                     err[0] = '\0';
                     if (sync_upload_item_ex(&cfg_snap, users[u].uid, users[u].username, cm, it,
-                                            upload_guard_aborted, &guard, NULL, NULL, err, sizeof(err))) {
+                                            upload_guard_aborted, &guard,
+                                            autosync_progress_cb, &apctx, err, sizeof(err))) {
                         uploaded++;
                         if (wi >= 0) {
                             watch[wi].pending = false;
@@ -1092,6 +1151,13 @@ static void *auto_sync_thread(void *arg) {
                         }
                         pending_deferred++;
                         pthread_mutex_lock(&app->mu);
+                        if (err[0]) {
+                            snprintf(app->status_bar, sizeof(app->status_bar),
+                                     "Auto-Sync erro (%s): %s", it->title_name, err);
+                        }
+                        app->progress_stage[0] = '\0';
+                        app->progress_done = 0;
+                        app->progress_total = 0;
                         app->busy = false;
                         pthread_mutex_unlock(&app->mu);
                     }
@@ -1285,8 +1351,14 @@ static void *auto_sync_thread(void *arg) {
                     guard.is_ps5 = watch[w].is_ps5;
                     guard.require_game_closed = !running;
 
+                    AutoSyncProgressCtx apctx2;
+                    memset(&apctx2, 0, sizeof(apctx2));
+                    apctx2.app = app;
+                    snprintf(apctx2.title_name, sizeof(apctx2.title_name), "%s", it.title_name);
+
                     if (sync_upload_item_ex(&cfg_snap, watch[w].uid, uname, cm, &it,
-                                            upload_guard_aborted, &guard, NULL, NULL, err, sizeof(err))) {
+                                            upload_guard_aborted, &guard,
+                                            autosync_progress_cb, &apctx2, err, sizeof(err))) {
                         watch[w].pending = false;
                         watch[w].retry_count = 0;
                         watch[w].next_retry_at = 0;

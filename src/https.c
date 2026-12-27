@@ -8,15 +8,48 @@
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
 
 #define SMS_MAX_HTTP_RESP_BYTES (4 * 1024 * 1024)
+#define SMS_IO_BUF_BYTES        (128 * 1024)
+#define SMS_CB_THROTTLE_MS      200
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void tune_socket_buffers(int fd) {
+    if (fd < 0) return;
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+    struct timeval snd_tv;
+    snd_tv.tv_sec = 30;
+    snd_tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+
+    static const int sizes[] = { 2 * 1024 * 1024, 1024 * 1024, 512 * 1024, 256 * 1024 };
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        int sz = sizes[i];
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
+    }
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        int sz = sizes[i];
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
+    }
+}
 
 typedef struct {
     mbedtls_net_context net;
@@ -104,6 +137,7 @@ static bool tls_connect(TlsConn *c, const char *host, char *err_buf, size_t err_
         tls_set_err(err_buf, err_sz, "connect", rc);
         return false;
     }
+    tune_socket_buffers(c->net.fd);
 
     rc = mbedtls_ssl_config_defaults(&c->conf, MBEDTLS_SSL_IS_CLIENT,
                                      MBEDTLS_SSL_TRANSPORT_STREAM,
@@ -518,7 +552,7 @@ bool https_upload_file_slice(const char *method,
     }
 
     ok = tls_write_all(conn, hdr, pos, err_buf, err_sz);
-    unsigned char *chunk = (unsigned char *)malloc(32768);
+    unsigned char *chunk = (unsigned char *)malloc(SMS_IO_BUF_BYTES);
     if (!chunk) {
         ok = false;
         if (err_buf) snprintf(err_buf, err_sz, "Memória insuficiente durante o upload.");
@@ -526,8 +560,9 @@ bool https_upload_file_slice(const char *method,
 
     uint64_t rem = slice_len;
     uint64_t sent = 0;
+    uint64_t last_cb_ms = 0;
     while (ok && rem > 0) {
-        size_t want = rem < 32768 ? (size_t)rem : 32768;
+        size_t want = rem < SMS_IO_BUF_BYTES ? (size_t)rem : SMS_IO_BUF_BYTES;
         size_t r = fread(chunk, 1, want, f);
         if (r == 0) {
             ok = false;
@@ -540,7 +575,13 @@ bool https_upload_file_slice(const char *method,
         }
         sent += r;
         rem -= r;
-        if (cb) cb("Enviando para o Google Drive...", offset + sent, total_size, ud);
+        if (cb) {
+            uint64_t now = monotonic_ms();
+            if (rem == 0 || now - last_cb_ms >= SMS_CB_THROTTLE_MS) {
+                last_cb_ms = now;
+                cb("Enviando para o Google Drive...", offset + sent, total_size, ud);
+            }
+        }
     }
 
     free(chunk);
@@ -617,15 +658,16 @@ bool https_upload_file(const char *method,
     }
 
     ok = tls_write_all(conn, hdr, pos, err_buf, err_sz);
-    unsigned char *chunk = (unsigned char *)malloc(32768);
+    unsigned char *chunk = (unsigned char *)malloc(SMS_IO_BUF_BYTES);
     if (!chunk) {
         ok = false;
         if (err_buf) snprintf(err_buf, err_sz, "Memória insuficiente durante o upload.");
     }
 
     uint64_t sent = 0;
+    uint64_t last_cb_ms = 0;
     while (ok) {
-        size_t r = fread(chunk, 1, 32768, f);
+        size_t r = fread(chunk, 1, SMS_IO_BUF_BYTES, f);
         if (r == 0) {
             if (ferror(f)) {
                 ok = false;
@@ -638,7 +680,13 @@ bool https_upload_file(const char *method,
             break;
         }
         sent += r;
-        if (cb) cb("Enviando para o Google Drive...", sent, total, ud);
+        if (cb) {
+            uint64_t now = monotonic_ms();
+            if (sent >= total || now - last_cb_ms >= SMS_CB_THROTTLE_MS) {
+                last_cb_ms = now;
+                cb("Enviando para o Google Drive...", sent, total, ud);
+            }
+        }
     }
 
     free(chunk);
@@ -841,15 +889,16 @@ static bool https_download_file_internal(const char *host,
         if (ok && cb) cb("Baixando do Google Drive...", written, has_cl ? total : 0, ud);
     }
 
-    unsigned char *buf = (unsigned char *)malloc(32768);
+    unsigned char *buf = (unsigned char *)malloc(SMS_IO_BUF_BYTES);
     if (!buf) {
         ok = false;
         if (err_buf) snprintf(err_buf, err_sz, "Memória insuficiente durante o download.");
     }
 
+    uint64_t last_dl_cb_ms = 0;
     while (ok) {
         if (is_chunked && cstate.state == 3) break;
-        int r = tls_read_some(conn, buf, 32768);
+        int r = tls_read_some(conn, buf, SMS_IO_BUF_BYTES);
         if (r < 0) {
             tls_set_err(err_buf, err_sz, "ssl_read", r);
             ok = false;
@@ -874,7 +923,13 @@ static bool https_download_file_internal(const char *host,
             }
             written += (uint64_t)r;
         }
-        if (cb) cb("Baixando do Google Drive...", written, has_cl ? total : 0, ud);
+        if (cb) {
+            uint64_t now = monotonic_ms();
+            if ((has_cl && written >= total) || now - last_dl_cb_ms >= SMS_CB_THROTTLE_MS) {
+                last_dl_cb_ms = now;
+                cb("Baixando do Google Drive...", written, has_cl ? total : 0, ud);
+            }
+        }
     }
 
     free(buf);

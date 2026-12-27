@@ -30,6 +30,7 @@ RUN git clone --depth 1 --branch v3.6.2 https://github.com/Mbed-TLS/mbedtls.git 
     && cd /tmp/mbedtls && git submodule update --init --depth 1 \
     && prospero-cmake -S /tmp/mbedtls -B /tmp/mbedtls/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_FLAGS="-O3 -march=znver2" \
         -DENABLE_TESTING=OFF \
         -DENABLE_PROGRAMS=OFF \
         -DUSE_STATIC_MBEDTLS_LIBRARY=ON \

@@ -13,7 +13,7 @@
 #define G_API_HOST   "www.googleapis.com"
 #define G_SCOPE      "https://www.googleapis.com/auth/drive.file"
 #define G_RESUMABLE_THRESHOLD (4ULL * 1024 * 1024)
-#define G_RESUMABLE_CHUNK     (8ULL * 1024 * 1024)
+#define G_RESUMABLE_CHUNK     (32ULL * 1024 * 1024)
 
 static void copy_str(const cJSON *obj, const char *key, char *dst, size_t sz) {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);

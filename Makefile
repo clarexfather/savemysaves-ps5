@@ -26,7 +26,7 @@ OBJS := $(SRCS:.c=.o)
 
 -include oauth.env
 
-CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
+CFLAGS := -O2 -march=znver2 -Wall -Wextra -Wno-unused-parameter -Wno-unused-function \
           -Isrc -Ithird_party \
           -I/user/homebrew/include \
           -I$(PS5_PAYLOAD_SDK)/target/include

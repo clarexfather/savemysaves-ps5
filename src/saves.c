@@ -534,6 +534,23 @@ bool saves_compute_hash(const char *uid, LocalSave *save, ProgressCb cb, void *u
 
 typedef struct {
     FILE *fp;
+    uint64_t cur_ofs;
+} ZipWriteCtx;
+
+static size_t zip_write_cb(void *pOpaque, mz_uint64 file_ofs, const void *pBuf, size_t n) {
+    ZipWriteCtx *ctx = (ZipWriteCtx *)pOpaque;
+    if ((uint64_t)file_ofs != ctx->cur_ofs) {
+        if (fseeko(ctx->fp, (off_t)file_ofs, SEEK_SET) != 0) return 0;
+        ctx->cur_ofs = (uint64_t)file_ofs;
+    }
+    size_t put = fwrite(pBuf, 1, n, ctx->fp);
+    ctx->cur_ofs += put;
+    return put;
+}
+
+typedef struct {
+    FILE *fp;
+    uint64_t cur_ofs;
     uint64_t base_done;
     uint64_t total_bytes;
     uint64_t last_report;
@@ -561,8 +578,12 @@ static size_t zip_read_cb(void *pOpaque, mz_uint64 file_ofs, void *pBuf, size_t 
         }
     }
 
-    if (fseeko(ctx->fp, (off_t)file_ofs, SEEK_SET) != 0) return 0;
+    if ((uint64_t)file_ofs != ctx->cur_ofs) {
+        if (fseeko(ctx->fp, (off_t)file_ofs, SEEK_SET) != 0) return 0;
+        ctx->cur_ofs = (uint64_t)file_ofs;
+    }
     size_t got = fread(pBuf, 1, n, ctx->fp);
+    ctx->cur_ofs += got;
 
     if (ctx->sha_ctx && ctx->hash_sequential) {
         if ((uint64_t)file_ofs == ctx->expected_ofs) {
@@ -635,9 +656,22 @@ bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char
     }
 
     remove(zip_path);
+    FILE *zfp = fopen(zip_path, "wb");
+    if (!zfp) {
+        fl_free(&fl);
+        if (err_buf) snprintf(err_buf, err_sz, "Falha ao criar arquivo ZIP temporário.");
+        return false;
+    }
+    setvbuf(zfp, NULL, _IOFBF, 512 * 1024);
+    ZipWriteCtx wctx = { .fp = zfp, .cur_ofs = 0 };
+
     mz_zip_archive zip;
     memset(&zip, 0, sizeof(zip));
-    if (!mz_zip_writer_init_file(&zip, zip_path, 0)) {
+    zip.m_pWrite = zip_write_cb;
+    zip.m_pIO_opaque = &wctx;
+    if (!mz_zip_writer_init(&zip, 0)) {
+        fclose(zfp);
+        remove(zip_path);
         fl_free(&fl);
         if (err_buf) snprintf(err_buf, err_sz, "Falha ao criar arquivo ZIP temporário.");
         return false;
@@ -673,8 +707,10 @@ bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char
             if (err_buf) snprintf(err_buf, err_sz, "Não foi possível ler o save (jogo aberto?).");
             break;
         }
+        setvbuf(fp, NULL, _IOFBF, 256 * 1024);
         ZipReadCtx rctx = {
             .fp = fp,
+            .cur_ofs = 0,
             .base_done = done_bytes,
             .total_bytes = total_bytes,
             .last_report = done_bytes,
@@ -688,10 +724,8 @@ bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char
             .cb = cb,
             .ud = ud
         };
-        /* Encrypted PS5 sdimg_ containers are incompressible: store directly for fast packing */
-        mz_uint level = (strstr(fl.items[i].rel_path, "sdimg_") != NULL)
-                            ? MZ_NO_COMPRESSION
-                            : MZ_BEST_SPEED;
+        /* Encrypted PS5/PS4 saves are incompressible: store directly (no Deflate) for fast packing */
+        mz_uint level = MZ_NO_COMPRESSION;
         time_t mt = (time_t)fl.items[i].mtime;
         mz_bool added = mz_zip_writer_add_read_buf_callback(
             &zip, fl.items[i].rel_path, zip_read_cb, &rctx,
@@ -720,6 +754,10 @@ bool saves_pack_zip_with_hash(const char *uid, const LocalSave *save, const char
         if (!ok && err_buf) snprintf(err_buf, err_sz, "Falha ao finalizar arquivo ZIP.");
     }
     mz_zip_writer_end(&zip);
+    if (fclose(zfp) != 0 && ok) {
+        ok = false;
+        if (err_buf) snprintf(err_buf, err_sz, "Erro ao gravar arquivo ZIP no disco.");
+    }
 
     /* Post-pack stability verification: guarantee no file changed or mounted during read */
     if (ok) {
