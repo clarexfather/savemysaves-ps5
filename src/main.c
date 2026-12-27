@@ -725,8 +725,8 @@ static void *worker_thread(void *arg) {
                      en ? "Updated to %s!" : "Atualizado para %s!", ui.latest_version);
             if (restarted) {
                 snprintf(app->modal_msg, sizeof(app->modal_msg),
-                         en ? "Update installed and restarting daemon now. Reload the page in a moment."
-                            : "Atualização instalada e reiniciando o daemon agora. Recarregue a página em instantes.");
+                         en ? "Update installed! Restarting daemon and reloading UI automatically..."
+                            : "Atualização instalada! Reiniciando o daemon e recarregando a tela automaticamente...");
                 ps5_notify(en ? "Save My Saves updated to %s!" : "Save My Saves atualizado para %s!", ui.latest_version);
             } else {
                 snprintf(app->modal_msg, sizeof(app->modal_msg),
