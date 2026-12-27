@@ -2,6 +2,8 @@
 #include "https.h"
 #include "cJSON.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +16,32 @@
 #define G_SCOPE      "https://www.googleapis.com/auth/drive.file"
 #define G_RESUMABLE_THRESHOLD (4ULL * 1024 * 1024)
 #define G_RESUMABLE_CHUNK     (32ULL * 1024 * 1024)
+
+static bool is_valid_drive_id(const char *s) {
+    if (!s || !s[0]) return false;
+    size_t len = 0;
+    for (const char *p = s; *p; p++, len++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '-')) return false;
+    }
+    return len >= 1 && len <= 128;
+}
+
+static bool is_allowed_google_upload_host(const char *host) {
+    if (!host || !host[0]) return false;
+    if (strcmp(host, "www.googleapis.com") == 0) return true;
+    size_t len = strlen(host);
+    const char *suf = ".googleapis.com";
+    size_t slen = strlen(suf);
+    if (len > slen && strcmp(host + len - slen, suf) == 0) {
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)host[i];
+            if (!(isalnum(c) || c == '.' || c == '-')) return false;
+        }
+        return true;
+    }
+    return false;
+}
 
 static void copy_str(const cJSON *obj, const char *key, char *dst, size_t sz) {
     const cJSON *v = cJSON_GetObjectItemCaseSensitive(obj, key);
@@ -83,7 +111,6 @@ static bool gdrive_refresh_token_force(AppConfig *cfg, char *err_buf, size_t err
     const cJSON *exp = cJSON_GetObjectItemCaseSensitive(root, "expires_in");
     int expires = cJSON_IsNumber(exp) ? exp->valueint : 3500;
     cfg->token_expires_at = (int64_t)time(NULL) + expires - 60;
-    config_save(cfg);
 
     cJSON_Delete(root);
     https_response_free(&resp);
@@ -122,6 +149,7 @@ static bool gdrive_api_request(AppConfig *cfg, const char *method, const char *p
             if (!gdrive_refresh_token_force(cfg, err_buf, err_sz)) {
                 return false;
             }
+            attempt--; /* Do not consume a transport retry attempt for token refresh */
             continue;
         }
         if (is_retryable_status(resp->status_code) && attempt < 2) {
@@ -130,6 +158,9 @@ static bool gdrive_api_request(AppConfig *cfg, const char *method, const char *p
             continue;
         }
         return true;
+    }
+    if (err_buf && !err_buf[0]) {
+        snprintf(err_buf, err_sz, "Falha de comunicação com o Google Drive após múltiplas tentativas.");
     }
     return false;
 }
@@ -214,7 +245,6 @@ DevicePollResult gdrive_poll_device_auth(AppConfig *cfg, const DeviceAuthSession
         const cJSON *exp = cJSON_GetObjectItemCaseSensitive(root, "expires_in");
         int expires = cJSON_IsNumber(exp) ? exp->valueint : 3500;
         cfg->token_expires_at = (int64_t)time(NULL) + expires - 60;
-        config_save(cfg);
         cJSON_Delete(root);
         https_response_free(&resp);
         return POLL_SUCCESS;
@@ -225,8 +255,11 @@ DevicePollResult gdrive_poll_device_auth(AppConfig *cfg, const DeviceAuthSession
     cJSON_Delete(root);
     https_response_free(&resp);
 
-    if (strcmp(err, "authorization_pending") == 0 || strcmp(err, "slow_down") == 0) {
+    if (strcmp(err, "authorization_pending") == 0) {
         return POLL_PENDING;
+    }
+    if (strcmp(err, "slow_down") == 0) {
+        return POLL_SLOW_DOWN;
     }
     if (strcmp(err, "expired_token") == 0) {
         if (err_buf) snprintf(err_buf, err_sz, "O código de verificação expirou. Tente conectar novamente.");
@@ -250,22 +283,22 @@ static bool find_file_in_folder(AppConfig *cfg, const char *parent_id, const cha
     escape_drive_q(mime ? mime : "", esc_mime, sizeof(esc_mime));
 
     char q[768];
-    if (parent_id && parent_id[0] && mime && mime[0]) {
+    const char *eff_parent = (parent_id && parent_id[0]) ? esc_parent : "root";
+    if (mime && mime[0]) {
         snprintf(q, sizeof(q), "name='%s' and '%s' in parents and mimeType='%s' and trashed=false",
-                 esc_name, esc_parent, esc_mime);
-    } else if (parent_id && parent_id[0]) {
-        snprintf(q, sizeof(q), "name='%s' and '%s' in parents and trashed=false", esc_name, esc_parent);
-    } else if (mime && mime[0]) {
-        snprintf(q, sizeof(q), "name='%s' and mimeType='%s' and trashed=false", esc_name, esc_mime);
+                 esc_name, eff_parent, esc_mime);
     } else {
-        snprintf(q, sizeof(q), "name='%s' and trashed=false", esc_name);
+        snprintf(q, sizeof(q), "name='%s' and '%s' in parents and trashed=false",
+                 esc_name, eff_parent);
     }
 
     char enc_q[1536];
     url_encode(q, enc_q, sizeof(enc_q));
 
     char path[1792];
-    snprintf(path, sizeof(path), "/drive/v3/files?q=%s&fields=files(id,name)&pageSize=1", enc_q);
+    snprintf(path, sizeof(path),
+             "/drive/v3/files?q=%s&orderBy=createdTime%%20asc&fields=files(id,name)&pageSize=1",
+             enc_q);
 
     HttpResponse resp;
     if (!gdrive_api_request(cfg, "GET", path, NULL, NULL, 0, &resp, err_buf, err_sz)) {
@@ -360,21 +393,53 @@ bool gdrive_load_manifest(AppConfig *cfg, const char *uid, const char *folder_na
 
     if (!gdrive_ensure_token(cfg, err_buf, err_sz)) return false;
 
-    /* Always ensure root folder "savemysaves-ps5" exists in Drive */
-    if (!ensure_folder(cfg, NULL, "savemysaves-ps5", cfg->root_folder_id,
-                       sizeof(cfg->root_folder_id), err_buf, err_sz)) {
-        return false;
+    /* Reuse cached root_folder_id when valid; otherwise look up or create in 'root' */
+    if (!is_valid_drive_id(cfg->root_folder_id)) {
+        if (!ensure_folder(cfg, NULL, "savemysaves-ps5", cfg->root_folder_id,
+                           sizeof(cfg->root_folder_id), err_buf, err_sz)) {
+            return false;
+        }
     }
-    config_save(cfg);
 
     char safe_name[64];
     sanitize_folder_name((folder_name && folder_name[0]) ? folder_name : uid,
                          safe_name, sizeof(safe_name));
     if (safe_name[0] == '\0') snprintf(safe_name, sizeof(safe_name), "%s", uid);
 
-    if (!ensure_folder(cfg, cfg->root_folder_id, safe_name, out->user_folder_id,
-                       sizeof(out->user_folder_id), err_buf, err_sz)) {
-        return false;
+    /* Prefer stable "<safe_name>_<uid>" folder, with backward-compatible lookup of legacy "<safe_name>" */
+    char stable_name[96];
+    if (strcmp(safe_name, uid) == 0) {
+        snprintf(stable_name, sizeof(stable_name), "%s", uid);
+    } else {
+        snprintf(stable_name, sizeof(stable_name), "%s_%s", safe_name, uid);
+    }
+
+    const char *folder_mime = "application/vnd.google-apps.folder";
+    if (!find_file_in_folder(cfg, cfg->root_folder_id, stable_name, folder_mime,
+                             out->user_folder_id, sizeof(out->user_folder_id), err_buf, err_sz)) {
+        /* Cached root_folder_id may have been deleted; re-ensure root once */
+        cfg->root_folder_id[0] = '\0';
+        if (!ensure_folder(cfg, NULL, "savemysaves-ps5", cfg->root_folder_id,
+                           sizeof(cfg->root_folder_id), err_buf, err_sz)) {
+            return false;
+        }
+        if (!find_file_in_folder(cfg, cfg->root_folder_id, stable_name, folder_mime,
+                                 out->user_folder_id, sizeof(out->user_folder_id), err_buf, err_sz)) {
+            return false;
+        }
+    }
+    if (out->user_folder_id[0] == '\0' && strcmp(stable_name, safe_name) != 0) {
+        /* Backward compatibility: reuse existing legacy "<username>" folder if present */
+        if (!find_file_in_folder(cfg, cfg->root_folder_id, safe_name, folder_mime,
+                                 out->user_folder_id, sizeof(out->user_folder_id), err_buf, err_sz)) {
+            return false;
+        }
+    }
+    if (out->user_folder_id[0] == '\0') {
+        if (!create_file_metadata(cfg, cfg->root_folder_id, stable_name, folder_mime,
+                                  out->user_folder_id, sizeof(out->user_folder_id), err_buf, err_sz)) {
+            return false;
+        }
     }
 
     if (!find_file_in_folder(cfg, out->user_folder_id, "manifest.json", NULL,
@@ -386,6 +451,10 @@ bool gdrive_load_manifest(AppConfig *cfg, const char *uid, const char *folder_na
     if (out->manifest_file_id[0] == '\0') {
         /* Fresh user on Drive: empty manifest is valid */
         return true;
+    }
+    if (!is_valid_drive_id(out->manifest_file_id)) {
+        if (err_buf) snprintf(err_buf, err_sz, "ID de manifest.json inválido retornado pelo Drive.");
+        return false;
     }
 
     char path[256];
@@ -406,24 +475,30 @@ bool gdrive_load_manifest(AppConfig *cfg, const char *uid, const char *folder_na
     const cJSON *saves = cJSON_GetObjectItemCaseSensitive(root, "saves");
     if (cJSON_IsArray(saves)) {
         int n = cJSON_GetArraySize(saves);
+        if (n > SMS_MAX_SAVES) out->truncated = true;
         for (int i = 0; i < n && out->count < SMS_MAX_SAVES; i++) {
             const cJSON *it = cJSON_GetArrayItem(saves, i);
             if (!cJSON_IsObject(it)) continue;
-            CloudSaveEntry *e = &out->items[out->count++];
-            memset(e, 0, sizeof(*e));
-            copy_str(it, "title_id", e->title_id, sizeof(e->title_id));
-            copy_str(it, "title_name", e->title_name, sizeof(e->title_name));
-            copy_str(it, "sha256", e->sha256, sizeof(e->sha256));
-            copy_str(it, "drive_file_id", e->drive_file_id, sizeof(e->drive_file_id));
-            copy_str(it, "source_console", e->source_console, sizeof(e->source_console));
+            CloudSaveEntry tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            copy_str(it, "title_id", tmp.title_id, sizeof(tmp.title_id));
+            copy_str(it, "drive_file_id", tmp.drive_file_id, sizeof(tmp.drive_file_id));
+            /* Security: discard malformed title_id or drive_file_id from remote manifest */
+            if (!saves_is_valid_title_id(tmp.title_id)) continue;
+            if (tmp.drive_file_id[0] && !is_valid_drive_id(tmp.drive_file_id)) continue;
+
+            copy_str(it, "title_name", tmp.title_name, sizeof(tmp.title_name));
+            copy_str(it, "sha256", tmp.sha256, sizeof(tmp.sha256));
+            copy_str(it, "source_console", tmp.source_console, sizeof(tmp.source_console));
             const cJSON *ps5 = cJSON_GetObjectItemCaseSensitive(it, "is_ps5");
             const cJSON *sz  = cJSON_GetObjectItemCaseSensitive(it, "size");
             const cJSON *mt  = cJSON_GetObjectItemCaseSensitive(it, "mtime");
             const cJSON *up  = cJSON_GetObjectItemCaseSensitive(it, "uploaded_at");
-            e->is_ps5 = cJSON_IsBool(ps5) ? cJSON_IsTrue(ps5) : true;
-            e->size = cJSON_IsNumber(sz) ? (uint64_t)sz->valuedouble : 0;
-            e->mtime = cJSON_IsNumber(mt) ? (int64_t)mt->valuedouble : 0;
-            e->uploaded_at = cJSON_IsNumber(up) ? (int64_t)up->valuedouble : 0;
+            tmp.is_ps5 = cJSON_IsBool(ps5) ? cJSON_IsTrue(ps5) : true;
+            tmp.size = (cJSON_IsNumber(sz) && sz->valuedouble >= 0) ? (uint64_t)sz->valuedouble : 0;
+            tmp.mtime = cJSON_IsNumber(mt) ? (int64_t)mt->valuedouble : 0;
+            tmp.uploaded_at = cJSON_IsNumber(up) ? (int64_t)up->valuedouble : 0;
+            out->items[out->count++] = tmp;
         }
     }
 
@@ -434,6 +509,10 @@ bool gdrive_load_manifest(AppConfig *cfg, const char *uid, const char *folder_na
 
 bool gdrive_save_manifest(AppConfig *cfg, CloudManifest *manifest,
                           char *err_buf, size_t err_sz) {
+    if (manifest->truncated) {
+        if (err_buf) snprintf(err_buf, err_sz, "Manifesto remoto excede o limite de %d jogos; gravação bloqueada para evitar perda de dados.", SMS_MAX_SAVES);
+        return false;
+    }
     if (!gdrive_ensure_token(cfg, err_buf, err_sz)) return false;
 
     if (manifest->manifest_file_id[0] == '\0') {
@@ -442,6 +521,10 @@ bool gdrive_save_manifest(AppConfig *cfg, CloudManifest *manifest,
                                   sizeof(manifest->manifest_file_id), err_buf, err_sz)) {
             return false;
         }
+    }
+    if (!is_valid_drive_id(manifest->manifest_file_id)) {
+        if (err_buf) snprintf(err_buf, err_sz, "ID de manifest.json inválido.");
+        return false;
     }
 
     cJSON *root = cJSON_CreateObject();
@@ -520,11 +603,16 @@ static bool parse_https_url(const char *url, char *host, size_t host_sz, char *p
     return true;
 }
 
-static bool parse_range_end(const char *range_hdr, uint64_t *out_end) {
+static bool parse_range_end(const char *range_hdr, uint64_t total_size, uint64_t *out_end) {
     if (!range_hdr || !range_hdr[0]) return false;
     const char *dash = strchr(range_hdr, '-');
-    if (!dash || dash[1] == '\0') return false;
-    *out_end = (uint64_t)strtoull(dash + 1, NULL, 10);
+    if (!dash || !isdigit((unsigned char)dash[1])) return false;
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(dash + 1, &end, 10);
+    if (errno == ERANGE || end == dash + 1) return false;
+    if (total_size > 0 && (uint64_t)v >= total_size) return false;
+    *out_end = (uint64_t)v;
     return true;
 }
 
@@ -540,6 +628,10 @@ static bool gdrive_upload_resumable(AppConfig *cfg, const char *user_folder_id,
         bool got_session = false;
 
         for (int attempt = 0; attempt < 3; attempt++) {
+            if (!is_valid_drive_id(file_id)) {
+                if (err_buf) snprintf(err_buf, err_sz, "ID de arquivo do Drive inválido.");
+                return false;
+            }
             char init_path[256];
             snprintf(init_path, sizeof(init_path),
                      "/upload/drive/v3/files/%s?uploadType=resumable", file_id);
@@ -559,6 +651,10 @@ static bool gdrive_upload_resumable(AppConfig *cfg, const char *user_folder_id,
             if (resp.status_code == 200 &&
                 parse_https_url(resp.location, sess_host, sizeof(sess_host), sess_path, sizeof(sess_path))) {
                 https_response_free(&resp);
+                if (!is_allowed_google_upload_host(sess_host)) {
+                    if (err_buf) snprintf(err_buf, err_sz, "Host de upload retornado pelo Drive não permitido (%s).", sess_host);
+                    return false;
+                }
                 got_session = true;
                 break;
             }
@@ -566,6 +662,7 @@ static bool gdrive_upload_resumable(AppConfig *cfg, const char *user_folder_id,
                 https_response_free(&resp);
                 refreshed = true;
                 if (!gdrive_refresh_token_force(cfg, err_buf, err_sz)) return false;
+                attempt--;
                 continue;
             }
             if (resp.status_code == 404 && !recreated) {
@@ -587,10 +684,14 @@ static bool gdrive_upload_resumable(AppConfig *cfg, const char *user_folder_id,
             https_response_free(&resp);
             return false;
         }
-        if (!got_session) return false;
+        if (!got_session) {
+            if (err_buf && !err_buf[0]) snprintf(err_buf, err_sz, "Não foi possível iniciar sessão de upload no Drive.");
+            return false;
+        }
 
         uint64_t offset = 0;
         int consecutive_err = 0;
+        int auth_retries = 0;
         bool restart_session = false;
 
         while (offset < total_size) {
@@ -609,7 +710,7 @@ static bool gdrive_upload_resumable(AppConfig *cfg, const char *user_folder_id,
                 }
                 if (resp.status_code == 308) {
                     uint64_t r_end = 0;
-                    if (parse_range_end(resp.range, &r_end) && r_end + 1 > offset) {
+                    if (parse_range_end(resp.range, total_size, &r_end) && r_end + 1 > offset) {
                         offset = r_end + 1;
                     } else {
                         offset += slice;
@@ -620,6 +721,10 @@ static bool gdrive_upload_resumable(AppConfig *cfg, const char *user_folder_id,
                 }
                 if (resp.status_code == 401) {
                     https_response_free(&resp);
+                    if (++auth_retries > 2) {
+                        if (err_buf) snprintf(err_buf, err_sz, "Sessão de upload rejeitada (HTTP 401) após renovação de token.");
+                        return false;
+                    }
                     if (!gdrive_refresh_token_force(cfg, err_buf, err_sz)) return false;
                     continue;
                 }
@@ -656,9 +761,18 @@ static bool gdrive_upload_resumable(AppConfig *cfg, const char *user_folder_id,
                     https_response_free(&presp);
                     return true;
                 }
+                if (presp.status_code == 401) {
+                    https_response_free(&presp);
+                    if (++auth_retries > 2) {
+                        if (err_buf) snprintf(err_buf, err_sz, "Sessão de upload expirada (HTTP 401).");
+                        return false;
+                    }
+                    if (!gdrive_refresh_token_force(cfg, err_buf, err_sz)) return false;
+                    continue;
+                }
                 if (presp.status_code == 308) {
                     uint64_t r_end = 0;
-                    if (parse_range_end(presp.range, &r_end)) {
+                    if (parse_range_end(presp.range, total_size, &r_end)) {
                         offset = r_end + 1;
                     } else {
                         offset = 0;
@@ -677,13 +791,17 @@ static bool gdrive_upload_resumable(AppConfig *cfg, const char *user_folder_id,
 
         if (!restart_session) return false;
     }
+    if (err_buf && !err_buf[0]) {
+        snprintf(err_buf, err_sz, "Sessão de upload expirou repetidamente no Google Drive.");
+    }
     return false;
 }
 
-bool gdrive_upload_save(AppConfig *cfg, const char *user_folder_id,
-                        const char *existing_file_id, const char *filename,
-                        const char *zip_path, char *out_file_id, size_t out_sz,
-                        ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
+static bool gdrive_upload_save_impl(AppConfig *cfg, const char *user_folder_id,
+                                    const char *existing_file_id, bool force_new,
+                                    const char *filename, const char *zip_path,
+                                    char *out_file_id, size_t out_sz,
+                                    ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
     if (!gdrive_ensure_token(cfg, err_buf, err_sz)) return false;
 
     struct stat st;
@@ -694,8 +812,17 @@ bool gdrive_upload_save(AppConfig *cfg, const char *user_folder_id,
     uint64_t total_size = (uint64_t)st.st_size;
 
     char file_id[128] = {0};
-    if (existing_file_id && existing_file_id[0]) {
+    if (!force_new && existing_file_id && existing_file_id[0]) {
+        if (!is_valid_drive_id(existing_file_id)) {
+            if (err_buf) snprintf(err_buf, err_sz, "ID de arquivo do Drive inválido.");
+            return false;
+        }
         snprintf(file_id, sizeof(file_id), "%s", existing_file_id);
+    } else if (force_new) {
+        if (!create_file_metadata(cfg, user_folder_id, filename, "application/zip",
+                                  file_id, sizeof(file_id), err_buf, err_sz)) {
+            return false;
+        }
     } else {
         if (!find_file_in_folder(cfg, user_folder_id, filename, NULL,
                                  file_id, sizeof(file_id), err_buf, err_sz)) {
@@ -721,12 +848,20 @@ bool gdrive_upload_save(AppConfig *cfg, const char *user_folder_id,
     bool refreshed = false;
     bool recreated = false;
     for (int attempt = 0; attempt < 3; attempt++) {
+        if (!is_valid_drive_id(file_id)) {
+            if (err_buf) snprintf(err_buf, err_sz, "ID de arquivo do Drive inválido.");
+            return false;
+        }
         char path[256];
         snprintf(path, sizeof(path), "/upload/drive/v3/files/%s?uploadType=media", file_id);
 
         HttpResponse resp;
         if (!https_upload_file("PATCH", G_API_HOST, path, cfg->access_token,
                                "application/zip", zip_path, &resp, cb, ud, err_buf, err_sz)) {
+            if (attempt < 2) {
+                sleep((unsigned)(1 << attempt));
+                continue;
+            }
             return false;
         }
 
@@ -739,6 +874,7 @@ bool gdrive_upload_save(AppConfig *cfg, const char *user_folder_id,
             https_response_free(&resp);
             refreshed = true;
             if (!gdrive_refresh_token_force(cfg, err_buf, err_sz)) return false;
+            attempt--;
             continue;
         }
         if (resp.status_code == 404 && !recreated) {
@@ -764,21 +900,68 @@ bool gdrive_upload_save(AppConfig *cfg, const char *user_folder_id,
     return false;
 }
 
+bool gdrive_upload_save(AppConfig *cfg, const char *user_folder_id,
+                        const char *existing_file_id, const char *filename,
+                        const char *zip_path, char *out_file_id, size_t out_sz,
+                        ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
+    return gdrive_upload_save_impl(cfg, user_folder_id, existing_file_id, false,
+                                   filename, zip_path, out_file_id, out_sz,
+                                   cb, ud, err_buf, err_sz);
+}
+
+bool gdrive_upload_save_new(AppConfig *cfg, const char *user_folder_id,
+                            const char *filename, const char *zip_path,
+                            char *out_file_id, size_t out_sz,
+                            ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
+    return gdrive_upload_save_impl(cfg, user_folder_id, NULL, true,
+                                   filename, zip_path, out_file_id, out_sz,
+                                   cb, ud, err_buf, err_sz);
+}
+
+bool gdrive_delete_file(AppConfig *cfg, const char *file_id,
+                        char *err_buf, size_t err_sz) {
+    if (!is_valid_drive_id(file_id)) return false;
+    if (!gdrive_ensure_token(cfg, err_buf, err_sz)) return false;
+    char path[256];
+    snprintf(path, sizeof(path), "/drive/v3/files/%s", file_id);
+    HttpResponse resp;
+    if (!gdrive_api_request(cfg, "DELETE", path, NULL, NULL, 0, &resp, err_buf, err_sz)) {
+        return false;
+    }
+    bool ok = (resp.status_code == 200 || resp.status_code == 204 || resp.status_code == 404);
+    https_response_free(&resp);
+    return ok;
+}
+
 bool gdrive_download_save(AppConfig *cfg, const char *file_id, const char *dst_zip,
                           ProgressCb cb, void *ud, char *err_buf, size_t err_sz) {
+    if (!is_valid_drive_id(file_id)) {
+        if (err_buf) snprintf(err_buf, err_sz, "ID de arquivo do Drive inválido.");
+        return false;
+    }
     if (!gdrive_ensure_token(cfg, err_buf, err_sz)) return false;
 
     char path[256];
     snprintf(path, sizeof(path), "/drive/v3/files/%s?alt=media", file_id);
-    int status = 0;
-    if (https_download_file(G_API_HOST, path, cfg->access_token, dst_zip,
-                            &status, cb, ud, err_buf, err_sz)) {
-        return true;
-    }
-    if (status == 401) {
-        if (!gdrive_refresh_token_force(cfg, err_buf, err_sz)) return false;
-        return https_download_file(G_API_HOST, path, cfg->access_token, dst_zip,
-                                   &status, cb, ud, err_buf, err_sz);
+
+    bool refreshed = false;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        int status = 0;
+        if (https_download_file(G_API_HOST, path, cfg->access_token, dst_zip,
+                                &status, cb, ud, err_buf, err_sz)) {
+            return true;
+        }
+        if (status == 401 && !refreshed) {
+            refreshed = true;
+            if (!gdrive_refresh_token_force(cfg, err_buf, err_sz)) return false;
+            attempt--;
+            continue;
+        }
+        if ((status == 0 || is_retryable_status(status)) && attempt < 2) {
+            sleep((unsigned)(1 << attempt));
+            continue;
+        }
+        return false;
     }
     return false;
 }

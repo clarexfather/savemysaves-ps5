@@ -18,11 +18,12 @@ typedef struct {
 } DeviceAuthSession;
 
 typedef enum {
-    POLL_PENDING = 0,
-    POLL_SUCCESS = 1,
-    POLL_EXPIRED = 2,
-    POLL_DENIED  = 3,
-    POLL_ERROR   = 4
+    POLL_PENDING   = 0,
+    POLL_SUCCESS   = 1,
+    POLL_EXPIRED   = 2,
+    POLL_DENIED    = 3,
+    POLL_ERROR     = 4,
+    POLL_SLOW_DOWN = 5
 } DevicePollResult;
 
 typedef struct {
@@ -43,6 +44,7 @@ typedef struct {
     char manifest_file_id[128];
     CloudSaveEntry items[SMS_MAX_SAVES];
     int count;
+    bool truncated;
 } CloudManifest;
 
 bool gdrive_start_device_auth(const AppConfig *cfg, DeviceAuthSession *out,
@@ -60,6 +62,14 @@ bool gdrive_upload_save(AppConfig *cfg, const char *user_folder_id,
                         const char *existing_file_id, const char *filename,
                         const char *zip_path, char *out_file_id, size_t out_sz,
                         ProgressCb cb, void *ud, char *err_buf, size_t err_sz);
+
+bool gdrive_upload_save_new(AppConfig *cfg, const char *user_folder_id,
+                            const char *filename, const char *zip_path,
+                            char *out_file_id, size_t out_sz,
+                            ProgressCb cb, void *ud, char *err_buf, size_t err_sz);
+
+bool gdrive_delete_file(AppConfig *cfg, const char *file_id,
+                        char *err_buf, size_t err_sz);
 
 bool gdrive_download_save(AppConfig *cfg, const char *file_id, const char *dst_zip,
                           ProgressCb cb, void *ud, char *err_buf, size_t err_sz);
